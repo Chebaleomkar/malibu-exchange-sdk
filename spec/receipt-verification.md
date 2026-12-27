@@ -3,7 +3,7 @@
 Every settled request on Malibu Exchange produces detached Ed25519-signed JSON envelopes. Anyone can verify receipts offline using only the public keys served at:
 
 ```text
-GET https://exchange.malibu.tech/v1/exchange/public-keys
+GET https://exchange.malibu.tech/v1/exchange/.well-known/keys.json
 ```
 
 ## 1. Strict Base64url Decoding (RFC 4648 Section 5)
@@ -44,7 +44,7 @@ After signature verification, decode `raw_jcs_bytes` strictly as UTF-8 (fatal on
 
 ## 4. Key Validity Windows
 
-When verifying against live keys from `/v1/exchange/public-keys` at reference timestamp `ref_time_ms`:
+When verifying against live keys from `/v1/exchange/.well-known/keys.json` at reference timestamp `ref_time_ms`:
 - Reject keys where `status == "compromised"` or `compromised_at_ms != null`
 - Reject if `not_before_ms` is set and `ref_time_ms < not_before_ms`
 - Reject if `not_after_ms` is set and `ref_time_ms > not_after_ms`

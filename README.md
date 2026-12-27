@@ -24,7 +24,7 @@ node vectors/verify_vectors.mjs
 Fetch live public verification keys from the exchange:
 
 ```bash
-curl -sS https://exchange.malibu.tech/v1/exchange/public-keys | jq .
+curl -sS https://exchange.malibu.tech/v1/exchange/.well-known/keys.json | jq .
 ```
 
 List active markets and quotes:
