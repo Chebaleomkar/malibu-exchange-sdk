@@ -1,0 +1,2362 @@
+openapi: 3.1.0
+info:
+  title: MalibuCE Open Compute Exchange API
+  version: 2.0.0
+  description: >
+    Frozen v2.0 wire contracts for the permissionless Compute Exchange:
+    public named provider board, OpenAI-compatible inference, x402 payment rails,
+    Base and Solana USDC deposits/payouts (deposits, payouts and x402 are not open yet), and
+    60-second hosted/push/pull provider onboarding.
+servers:
+  - url: https://exchange.example.com
+    description: Production router placeholder
+
+paths:
+  /v1/exchange/markets:
+    get:
+      summary: List public model summaries
+      operationId: listMarkets
+      responses:
+        "200":
+          description: Model summaries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/MarketSummary"
+
+  /v1/exchange/offers:
+    get:
+      summary: List public named live offers
+      operationId: listOffers
+      parameters:
+        - name: model_id
+          in: query
+          schema:
+            type: string
+        - name: model
+          in: query
+          description: Alias for model_id. Returns 400 if both model_id and model are supplied with different values.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Public named offers
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PublicOffer"
+
+  /v1/exchange/offers/{offer_id}/verification:
+    get:
+      summary: Get latest sanitized verification receipt summary for a public offer
+      operationId: getOfferVerification
+      security: []
+      parameters:
+        - name: offer_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Latest verification receipt summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OfferVerificationReceiptSummary"
+        "404":
+          description: Public offer or verification receipt not found
+        "429":
+          description: Rate limit exceeded
+
+  /v1/exchange/market-references:
+    get:
+      summary: Prices seen on another market for one model (comparison only, not buyable here)
+      operationId: listMarketReferences
+      security: []
+      parameters:
+        - name: model_id
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Current references; empty when the feed is off, stale, or has none
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [model_id, fetched_at_ms, references]
+                properties:
+                  model_id: { type: string }
+                  fetched_at_ms: { type: integer, minimum: 0 }
+                  references:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        model_id: { type: string }
+                        region: { type: string }
+                        precision: { type: string }
+                        input_micro_usd_per_mtok: { type: integer, minimum: 0 }
+                        cache_read_micro_usd_per_mtok: { type: integer, minimum: 0, nullable: true }
+                        output_micro_usd_per_mtok: { type: integer, minimum: 0 }
+                        max_context_tokens: { type: integer, nullable: true }
+                        max_output_tokens: { type: integer, nullable: true }
+                        valid_until_ms: { type: integer, minimum: 0 }
+        "400":
+          description: model_id missing or too long
+
+  /v1/exchange/market-listings:
+    get:
+      summary: Public prices of providers that have not joined (information only, not buyable here)
+      operationId: listMarketListings
+      security: []
+      responses:
+        "200":
+          description: Current listings; empty when none are set up or the prices are too old
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [listings]
+                properties:
+                  listings:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, model_id, input_micro_usd_per_mtok, cache_read_micro_usd_per_mtok, output_micro_usd_per_mtok, uptime_pct, source, source_url, fetched_at_ms]
+                      properties:
+                        name: { type: string }
+                        logo_url: { type: string }
+                        model_id: { type: string }
+                        input_micro_usd_per_mtok: { type: integer, minimum: 0 }
+                        cache_read_micro_usd_per_mtok: { type: [integer, "null"], minimum: 0 }
+                        output_micro_usd_per_mtok: { type: integer, minimum: 0 }
+                        uptime_pct: { type: [number, "null"] }
+                        source: { type: string }
+                        source_url: { type: string }
+                        fetched_at_ms: { type: integer, minimum: 0 }
+
+  /v1/exchange/standing-demand:
+    get:
+      summary: Standing programmatic demand the operator has announced
+      operationId: getStandingDemand
+      security: []
+      responses:
+        "200":
+          description: Configured targets; active is false and targets empty when none are set up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [active, headline, targets]
+                properties:
+                  active: { type: boolean }
+                  headline: { type: string }
+                  targets:
+                    type: array
+                    items:
+                      type: object
+                      required: [model_id, max_blended_micro_usd_per_mtok, top_k, mix_id]
+                      properties:
+                        model_id: { type: string }
+                        max_blended_micro_usd_per_mtok: { type: integer, minimum: 1 }
+                        top_k: { type: integer, minimum: 1, maximum: 10 }
+                        mix_id: { type: string, enum: [coding, chat, cached, input, output] }
+                        daily_budget_micro_usd: { type: integer, minimum: 0 }
+
+  /v1/exchange/stats:
+    get:
+      summary: Public settled volume, requests and tokens by model, by seller and over time
+      operationId: getExchangeStats
+      security: []
+      parameters:
+        - name: window
+          in: query
+          required: false
+          schema: { type: string, enum: ["24h", "7d", "30d", "all"], default: "24h" }
+      responses:
+        "200":
+          description: >-
+            Totals for the window, counted from the day stats began (no backfill). Jobs on unlisted
+            or privately owned offers are never counted. requests counts every answered job however it
+            was paid: jobs a buyer paid for, jobs the exchange funded, and jobs that cost nothing (free
+            promos, zero usage). free_requests and free_tokens are the part of requests and of the
+            tokens that cost nothing, so paid and free activity stay apart (requests - free_requests
+            are the jobs where money moved). input_tokens, cached_tokens, output_tokens and
+            total_tokens include free jobs. Free jobs also make a model or seller active.
+            failed_requests counts errors, timeouts and waived jobs, which are never in requests.
+            volume_nanos is what buyers paid (exchange-funded and free jobs add none); paid_tokens are
+            the tokens of jobs a buyer paid for, the denominator of an average paid price. Before this
+            version requests, tokens and activity left free jobs out. by_model and by_provider list
+            only rows with at least one request;
+            removed or payout-frozen sellers are also left out of by_provider. Everything left out of
+            the rows stays in the totals. Cached for 30 seconds per window.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [window, since_ms, bucket_ms, generated_at_ms, totals, by_model, by_provider, series]
+                properties:
+                  window: { type: string }
+                  since_ms: { type: integer, minimum: 0 }
+                  bucket_ms: { type: integer, minimum: 1 }
+                  generated_at_ms: { type: integer, minimum: 0 }
+                  totals:
+                    type: object
+                    required: [volume_nanos, requests, failed_requests, free_requests, input_tokens, cached_tokens, output_tokens, paid_tokens, active_models, active_providers]
+                    properties:
+                      volume_nanos: { type: integer, minimum: 0 }
+                      requests: { type: integer, minimum: 0 }
+                      failed_requests: { type: integer, minimum: 0 }
+                      paid_tokens: { type: integer, minimum: 0 }
+                      free_requests: { type: integer, minimum: 0 }
+                      free_tokens: { type: integer, minimum: 0 }
+                      input_tokens: { type: integer, minimum: 0 }
+                      cached_tokens: { type: integer, minimum: 0 }
+                      output_tokens: { type: integer, minimum: 0 }
+                      active_models: { type: integer, minimum: 0 }
+                      active_providers: { type: integer, minimum: 0 }
+                  by_model:
+                    type: array
+                    items:
+                      type: object
+                      required: [model_id, volume_nanos, requests, failed_requests, free_requests, input_tokens, cached_tokens, output_tokens, paid_tokens, offer_count, best_price_micro_usd_per_mtok]
+                      properties:
+                        model_id: { type: string }
+                        volume_nanos: { type: integer, minimum: 0 }
+                        requests: { type: integer, minimum: 0 }
+                        failed_requests: { type: integer, minimum: 0 }
+                        paid_tokens: { type: integer, minimum: 0 }
+                        free_requests: { type: integer, minimum: 0 }
+                        free_tokens: { type: integer, minimum: 0 }
+                        input_tokens: { type: integer, minimum: 0 }
+                        cached_tokens: { type: integer, minimum: 0 }
+                        output_tokens: { type: integer, minimum: 0 }
+                        offer_count: { type: integer, minimum: 0 }
+                        best_price_micro_usd_per_mtok: { type: integer, minimum: 0 }
+                  by_provider:
+                    type: array
+                    items:
+                      type: object
+                      required: [provider_slug, display_name, logo_url, trust_tier, models_served, volume_nanos, requests, failed_requests, input_tokens, cached_tokens, output_tokens, uptime_24h_bps]
+                      properties:
+                        provider_slug: { type: string }
+                        display_name: { type: string }
+                        logo_url: { type: [string, "null"] }
+                        trust_tier: { type: string }
+                        models_served: { type: integer, minimum: 0 }
+                        volume_nanos: { type: integer, minimum: 0 }
+                        requests: { type: integer, minimum: 0 }
+                        failed_requests: { type: integer, minimum: 0 }
+                        free_requests: { type: integer, minimum: 0 }
+                        input_tokens: { type: integer, minimum: 0 }
+                        cached_tokens: { type: integer, minimum: 0 }
+                        output_tokens: { type: integer, minimum: 0 }
+                        free_tokens: { type: integer, minimum: 0 }
+                        uptime_24h_bps: { type: [integer, "null"], minimum: 0, maximum: 10000 }
+                  series:
+                    type: array
+                    items:
+                      type: object
+                      required: [bucket_ms, volume_nanos, requests, total_tokens]
+                      properties:
+                        bucket_ms: { type: integer, minimum: 0 }
+                        volume_nanos: { type: integer, minimum: 0 }
+                        requests: { type: integer, minimum: 0 }
+                        free_requests: { type: integer, minimum: 0 }
+                        total_tokens: { type: integer, minimum: 0 }
+        "400":
+          description: window is not one of 24h, 7d, 30d, all
+        "503":
+          description: Stats could not be read right now
+
+  /v1/exchange/deposits:
+    get:
+      summary: Say whether buyers can add money right now
+      operationId: depositStatus
+      responses:
+        "200":
+          description: Deposit status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [state]
+                properties:
+                  state:
+                    type: string
+                    enum: [closed, invited, paused, test]
+                    description: invited means that only wallets the exchange has invited can deposit; test means a test copy where balances are test credit
+
+  /v1/exchange/promotions:
+    get:
+      summary: List active provider-funded zero-price promotions
+      operationId: listPromotions
+      responses:
+        "200":
+          description: Active promotions
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PromotionItem"
+
+  /v1/exchange/dry-run:
+    post:
+      summary: Run shared 17-filter eligibility check without reserving funds
+      operationId: dryRunMatch
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: { type: string }
+                exchange:
+                  $ref: "#/components/schemas/ExchangeRequestOptions"
+      responses:
+        "200":
+          description: Advisory match result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DryRunResponse"
+        "413":
+          description: Request body too large (request_too_large)
+
+  /v1/exchange/receipts/{job_id}:
+    get:
+      summary: Fetch detached signed receipt envelopes for a buyer job
+      operationId: getReceipt
+      parameters:
+        - name: job_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Detached receipt bundle
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReceiptBundle"
+        "404":
+          description: Not found (foreign job IDs also return 404)
+
+  /v1/exchange/.well-known/keys.json:
+    get:
+      summary: Historical and active Exchange Ed25519 verification keys
+      operationId: getWellKnownKeys
+      responses:
+        "200":
+          description: Public key ring
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [keys]
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/PublicKeyEntry"
+
+  /v1/models:
+    get:
+      summary: List live public models (OpenAI-compatible)
+      operationId: listModels
+      security: []
+      responses:
+        "200":
+          description: OpenAI-compatible model list derived from active listed offers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object:
+                    type: string
+                    const: list
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, object, created, owned_by]
+                      properties:
+                        id: { type: string }
+                        object:
+                          type: string
+                          const: model
+                        created: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                        owned_by: { type: string }
+
+  /v1/chat/completions:
+    post:
+      summary: OpenAI-compatible inference with full upfront holds or stateless x402
+      operationId: createChatCompletion
+      description: >-
+        Everything sent to the provider is counted as input: messages, tools, answer formats and every field inside
+        them. A top-level field the exchange does not know is not sent, and X-CE-Ignored-Fields names it. Input whose
+        size is not visible in the request (stored files, PDF, audio, tools the provider runs, such as web search) is
+        refused with code unsupported_input. Tool calls are charged as output. Thinking is charged up to what was sent
+        to you, unless the exchange has set a limit for a model that does not show its thinking. Settings that hide
+        thinking are not sent. On the receipt, reasoning_output_tokens is the thinking in the total the provider reported and
+        clamped_reasoning_output_tokens is what was charged.
+        Cache writes are charged as such only when the request asks for them with cache_control, and long ones only with
+        ttl 1h. Otherwise they cost no more than ordinary input.
+        A stream canceled after the provider answered with 2xx headers and before the first output token is charged
+        for its input only (terminal state buyer_cancel_partial, no output), at the provider's count of the input when
+        that is no larger than the exchange's own estimate, else at the estimate; a free promotional request then uses
+        its free request. A request canceled before the provider answered, a request without streaming canceled
+        before its answer arrived, and a stream canceled later than the exchange's own time to a first token after
+        the request was sent to the provider (8 seconds by default, plus 1 second per 10,000 input tokens) cost nothing.
+        A request body declared over 16 MiB is refused with 413 (request_too_large) before it is read, and one without
+        a declared size is cut off at 16 MiB with 413. Without a key, and with x402 off, a request is refused with 401
+        before its body is read.
+      parameters:
+        - name: X-CE-Pin-Offer
+          in: header
+          schema:
+            type: string
+        - name: X-CE-Free-Only
+          in: header
+          description: true means the same as exchange.session.free_only. Only $0 promo offers can serve the request. Any value other than true or false is refused with 400.
+          schema:
+            type: string
+            enum: ["true", "false"]
+        - name: X-CE-Explain
+          in: header
+          schema:
+            type: string
+            enum: ["true"]
+        - name: X-CE-Tag
+          in: header
+          schema:
+            type: string
+            maxLength: 64
+        - name: Idempotency-Key
+          in: header
+          schema:
+            type: string
+        - name: X-PAYMENT
+          in: header
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model: { type: string }
+                stream: { type: boolean }
+                max_tokens: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                max_completion_tokens: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                exchange:
+                  $ref: "#/components/schemas/ExchangeRequestOptions"
+      responses:
+        "200":
+          description: Completion or SSE stream
+          headers:
+            X-CE-Job-Id:
+              schema:
+                type: string
+            X-CE-Buyer-Limit-Nanos:
+              schema:
+                type: string
+            X-CE-Effective-Max-Tokens:
+              schema:
+                type: string
+            X-CE-Remaining-Balance-Nanos:
+              schema:
+                type: string
+            X-CE-Ignored-Fields:
+              description: Request fields that were not sent to the provider, separated by commas
+              schema: { type: string }
+        "400":
+          description: Invalid request, or input that cannot be counted (unsupported_input)
+        "401":
+          description: Invalid key, or no key while x402 is off
+        "413":
+          description: Request body too large (request_too_large)
+        "402":
+          description: x402 payment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/X402Challenge"
+        "409":
+          description: Idempotency conflict or replay
+        "429":
+          description: Rate limit or free quota exhausted
+
+  /v1/messages:
+    post:
+      summary: Anthropic-compatible Messages inference with cache_control, thinking preservation, and x402
+      operationId: anthropicMessages
+      description: >-
+        Everything sent to the provider is counted as input: messages, tools, answer formats and every field inside
+        them. A top-level field the exchange does not know is not sent, and X-CE-Ignored-Fields names it. Input whose
+        size is not visible in the request (stored files, PDF, audio, tools the provider runs, such as web search) is
+        refused with code unsupported_input. Tool calls are charged as output. Thinking is charged up to what was sent
+        to you, unless the exchange has set a limit for a model that does not show its thinking. Settings that hide
+        thinking are not sent. On the receipt, reasoning_output_tokens is the thinking in the total the provider reported and
+        clamped_reasoning_output_tokens is what was charged.
+        Cache writes are charged as such only when the request asks for them with cache_control, and long ones only with
+        ttl 1h. Otherwise they cost no more than ordinary input.
+        A stream canceled after the provider answered with 2xx headers and before the first output token is charged
+        for its input only (terminal state buyer_cancel_partial, no output), at the provider's count of the input when
+        that is no larger than the exchange's own estimate, else at the estimate; a free promotional request then uses
+        its free request. A request canceled before the provider answered, a request without streaming canceled
+        before its answer arrived, and a stream canceled later than the exchange's own time to a first token after
+        the request was sent to the provider (8 seconds by default, plus 1 second per 10,000 input tokens) cost nothing.
+        A request body declared over 16 MiB is refused with 413 (request_too_large) before it is read, and one without
+        a declared size is cut off at 16 MiB with 413. Without a key, and with x402 off, a request is refused with 401
+        before its body is read.
+      parameters:
+        - name: Authorization
+          in: header
+          schema: { type: string }
+        - name: x-api-key
+          in: header
+          schema: { type: string }
+        - name: anthropic-version
+          in: header
+          schema: { type: string, default: "2023-06-01" }
+        - name: anthropic-beta
+          in: header
+          schema: { type: string }
+        - name: Idempotency-Key
+          in: header
+          schema: { type: string, maxLength: 128 }
+        - name: X-CE-Pin-Offer
+          in: header
+          schema: { type: string }
+        - name: X-CE-Free-Only
+          in: header
+          description: true means the same as exchange.session.free_only. Only $0 promo offers can serve the request. Any value other than true or false is refused with 400.
+          schema: { type: string, enum: ["true", "false"] }
+        - name: X-CE-Tag
+          in: header
+          schema: { type: string, maxLength: 64 }
+        - name: X-PAYMENT
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, max_tokens, messages]
+              properties:
+                model: { type: string }
+                max_tokens: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                stream: { type: boolean }
+                system: {}
+                messages: { type: array, items: { type: object } }
+                tools: { type: array, items: { type: object } }
+                tool_choice: {}
+                thinking: { type: object }
+                cache_control: { type: object }
+                context_management: { type: object, description: Only edits that clear input }
+                output_config: { type: object }
+                output_format: { type: object }
+                metadata: { type: object }
+                temperature: { type: number }
+                top_p: { type: number }
+                top_k: { type: integer, minimum: 0 }
+                stop_sequences: { type: array, items: { type: string } }
+                prompt_cache_key: { type: string }
+                exchange:
+                  $ref: "#/components/schemas/ExchangeRequestOptions"
+      responses:
+        "200":
+          description: Completion JSON or SSE stream (with immutable job headers)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnthropicMessagesResponse"
+            text/event-stream:
+              schema:
+                type: string
+          headers:
+            X-CE-Job-Id:
+              schema: { type: string }
+            X-CE-Buyer-Limit-Nanos:
+              schema: { type: string }
+            X-CE-Effective-Max-Tokens:
+              schema: { type: string }
+            X-CE-Remaining-Balance-Nanos:
+              schema: { type: string }
+            X-CE-Ignored-Fields:
+              description: Request fields that were not sent to the provider, separated by commas
+              schema: { type: string }
+        "400":
+          description: Invalid request or header, or input that cannot be counted (unsupported_input)
+        "401":
+          description: Unauthorized
+        "413":
+          description: Request body too large (request_too_large)
+        "402":
+          description: x402 payment required
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/X402Challenge"
+        "403":
+          description: Restricted address
+        "404":
+          description: Pinned offer not found
+        "409":
+          description: Idempotency conflict or replay
+        "429":
+          description: Rate limit or free quota exhausted
+        "500":
+          description: Settlement failure
+        "502":
+          description: Upstream inference failed
+        "503":
+          description: No eligible offer or server overloaded
+
+  /v1/messages/count_tokens:
+    post:
+      summary: Zero-billing Anthropic-compatible input token counter
+      operationId: anthropicCountTokens
+      parameters:
+        - name: x-api-key
+          in: header
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model, messages]
+              properties:
+                model: { type: string }
+                system: {}
+                messages: { type: array, items: { type: object } }
+                tools: { type: array, items: { type: object } }
+                tool_choice: {}
+                thinking: { type: object }
+      responses:
+        "200":
+          description: Estimated input token count
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CountTokensResponse"
+        "400":
+          description: Invalid request, or input that cannot be counted (unsupported_input)
+        "413":
+          description: Request body too large (request_too_large)
+        "429":
+          description: Rate limit exceeded
+
+  /v1/x402/topup:
+    post:
+      summary: One-click x402 session top-up returning a fresh buyer API key
+      operationId: x402Topup
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [amount_atomic, network]
+              properties:
+                amount_atomic:
+                  type: integer
+                  minimum: 1
+                  maximum: 9007199254740991
+                network:
+                  $ref: "#/components/schemas/PayoutChain"
+      responses:
+        "200":
+          description: Top-up settled and buyer API key minted
+        "402":
+          description: x402 challenge
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/X402Challenge"
+
+  /v1/control/providers/register:
+    post:
+      summary: Permissionless Day-1 provider registration (no invite token or KYC wall)
+      operationId: registerProvider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [slug, display_name, payout_chain, payout_address, settlement_mode]
+              properties:
+                slug: { type: string }
+                display_name: { type: string }
+                payout_chain:
+                  $ref: "#/components/schemas/PayoutChain"
+                  description: New sign-ups with solana_usdc are refused with payout_chain_unavailable until Solana payouts open.
+                payout_address: { type: string }
+                settlement_mode:
+                  $ref: "#/components/schemas/SettlementMode"
+      responses:
+        "201":
+          description: >-
+            Provider registered and signed in. The signature that proves the wallet also opens the
+            browser session (cookie plus csrf_token), so no second signature is needed. account_id,
+            role and csrf_token are absent when payout_address is not the signing wallet. The same
+            wallet and slug again update display_name and logo_url. A wallet signs in to the account
+            it registered itself before one that another wallet registered to pay it.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ProviderID: { type: string }
+                  Slug: { type: string }
+                  DisplayName: { type: string }
+                  account_id: { type: string }
+                  role: { type: string, enum: [provider] }
+                  csrf_token: { type: string }
+        "400":
+          description: Registration refused (invalid_request, invalid_slug, invalid_signature, challenge_expired or payout_chain_unavailable)
+        "403":
+          description: Request came from another website (forbidden) or the address is restricted (address_restricted)
+        "409":
+          description: Name already in use (slug_taken) or wallet already registered (wallet_registered)
+        "429":
+          description: Too many sign-ups from this network or wallet
+        "503":
+          description: Wallet sign-in is not configured (auth_unavailable)
+
+  /v1/control/providers/hosted/offers:
+    post:
+      summary: Mode C 60-second hosted offer creation with live 30s probe
+      operationId: createHostedOffer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [offer_id, base_url, api_key, model_id, served_model, pricing, max_concurrent_streams]
+              properties:
+                offer_id: { type: string, description: "<provider-slug>:<name>" }
+                preset_id: { type: string }
+                metering_profile_id: { type: string }
+                supply_class: { type: string }
+                promo: { type: object, nullable: true }
+                supported_features:
+                  type: array
+                  items: { type: string }
+                  description: Declaring "tools" adds a streamed function call to the probe
+                reasoning_efforts:
+                  type: array
+                  items: { type: string }
+                region: { type: string }
+                precision: { type: string }
+                data_collection: { type: string }
+                quota_reset_utc: { type: string, description: "HH:MM" }
+                visibility: { type: string, enum: [public, unlisted] }
+                owner_buyer_id: { type: string }
+                expected_marker: { type: string }
+                declared_params: { type: object }
+                max_context_tokens: { type: integer, minimum: 0, maximum: 4194304, default: 128000 }
+                max_output_tokens: { type: integer, minimum: 0, maximum: 4194304, default: 8192 }
+                base_url: { type: string, format: uri }
+                api_key: { type: string }
+                model_id: { type: string }
+                served_model: { type: string }
+                pricing:
+                  $ref: "#/components/schemas/Pricing"
+                max_concurrent_streams:
+                  type: integer
+                  minimum: 1
+                  maximum: 9007199254740991
+      responses:
+        "201":
+          description: >-
+            Offer probed and published Day 1 as NEW_UNVERIFIED, then renewed while healthy. The field notice says when
+            thinking that is not sent to the buyer is not paid for this model.
+        "400":
+          description: Rejected; error.code names the failed check
+
+  /v1/provider/notices:
+    get:
+      summary: Contiguous provider notice journal catch-up
+      operationId: listProviderNotices
+      parameters:
+        - name: epoch
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 9007199254740991
+        - name: after_seq
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 9007199254740991
+      responses:
+        "200":
+          description: Ordered provider notices
+        "409":
+          description: Epoch changed after restore
+        "410":
+          description: Cursor expired past retention window
+
+  /v1/provider/ws:
+    get:
+      summary: Mode A Push WebSocket endpoint (header-only Bearer sk-cep-... auth, 1s/5s heartbeat, atomic bid_snapshot)
+      security:
+        - bearerAuth: []
+      responses:
+        "101":
+          description: WebSocket upgraded
+        "401":
+          description: Missing or invalid provider API key (query-string credentials forbidden)
+        "403":
+          description: Provider is payout frozen
+        "503":
+          description: Server draining or push websocket disabled
+
+  /v1/control/providers/pull/refresh:
+    post:
+      summary: Trigger an on-demand Pull offers.json refresh (1 per 10 seconds per provider)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Pull manifest refreshed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [refreshed, offer_count]
+                properties:
+                  refreshed: { type: boolean }
+                  offer_count: { type: integer, minimum: 0, maximum: 500 }
+        "401":
+          description: Provider authentication required
+        "404":
+          description: Provider not registered for pull mode
+        "409":
+          description: Provider pull polling paused
+        "429":
+          description: Refresh rate limit exceeded (1/10s)
+        "502":
+          description: Failed to refresh pull manifest
+        "503":
+          description: Pull service not configured
+
+  /v1/exchange/stream:
+    get:
+      summary: Live public market snapshot and delta WebSocket stream
+      responses:
+        "101":
+          description: WebSocket upgraded
+        "403":
+          description: Disallowed Origin header
+        "503":
+          description: Server not ready
+
+  /v1/control/auth/config:
+    get:
+      summary: Public sign-in configuration
+      responses:
+        "200":
+          description: Public authentication feature configuration
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [walletconnect_project_id, google_oauth, github_oauth, email_magic_link]
+                properties:
+                  walletconnect_project_id: { type: string }
+                  google_oauth: { type: boolean }
+                  github_oauth: { type: boolean }
+                  email_magic_link: { type: boolean }
+        "429":
+          description: Rate limit exceeded
+
+  /v1/control/auth/oauth/{provider}/start:
+    get:
+      summary: Start buyer-only OAuth sign-in flow (Google or GitHub)
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: { type: string, enum: [google, github] }
+      responses:
+        "302":
+          description: Redirect to provider authorization endpoint with short-lived browser nonce cookie
+        "404":
+          description: Unsupported OAuth provider
+        "429":
+          description: Rate limit exceeded
+        "500":
+          description: Internal error
+        "503":
+          description: OAuth provider not configured
+
+  /v1/control/auth/oauth/{provider}/callback:
+    get:
+      summary: Complete buyer-only OAuth sign-in callback
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: { type: string, enum: [google, github] }
+        - name: code
+          in: query
+          schema: { type: string }
+        - name: state
+          in: query
+          schema: { type: string }
+        - name: error
+          in: query
+          schema: { type: string }
+      responses:
+        "302":
+          description: Redirect to /console on success (sets HttpOnly ce_session cookie) or /?auth_error=<code> on error
+
+  /v1/control/auth/email/start:
+    post:
+      summary: Send a single-use buyer sign-in magic link via email
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email, maxLength: 254 }
+      responses:
+        "200":
+          description: Generic confirmation regardless of whether the email exists
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sent]
+                properties:
+                  sent: { type: boolean }
+        "400":
+          description: Invalid request or email format
+        "403":
+          description: Cross-site request rejected
+        "429":
+          description: Rate limit exceeded
+        "500":
+          description: Internal error
+        "503":
+          description: Email sign-in not configured
+
+  /v1/control/auth/email/verify:
+    post:
+      summary: Consume a single-use email magic-link token and open a buyer session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        "200":
+          description: Buyer session created with CSRF token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account_id, role, csrf_token, created]
+                properties:
+                  account_id: { type: string }
+                  role: { type: string }
+                  csrf_token: { type: string }
+                  created: { type: boolean }
+        "400":
+          description: Invalid request body
+        "401":
+          description: Invalid or expired magic-link token
+        "403":
+          description: Cross-site request rejected
+        "409":
+          description: Email already linked to another account (account_link_conflict)
+        "429":
+          description: Rate limit exceeded
+        "503":
+          description: Email sign-in not configured or ledger unavailable (ledger_unavailable)
+
+  /v1/control/auth/nonce:
+    post:
+      summary: Issue single-use wallet sign-in or registration challenge
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chain, address, purpose]
+              properties:
+                chain: { type: string, enum: [base, solana] }
+                address: { type: string }
+                purpose: { type: string, enum: [login, register_buyer, register_provider] }
+                binding_sha256: { type: string }
+                slug: { type: string }
+                payout_chain:
+                  type: string
+                  enum: [base_usdc, solana_usdc]
+                  description: New sign-ups with solana_usdc are refused with payout_chain_unavailable until Solana payouts open.
+                payout_address: { type: string }
+      responses:
+        "200":
+          description: Challenge issued (includes exact server issued_at_ms)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nonce, message, issued_at_ms, expires_at_ms]
+                properties:
+                  address: { type: string, description: The address in checksum form. Send it back with the signature. }
+                  nonce: { type: string }
+                  message: { type: string }
+                  issued_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                  expires_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        "400":
+          description: Request could not be read, an address is invalid, or the payout network is not open to new providers (payout_chain_unavailable)
+        "409":
+          description: The requested provider name is already in use (slug_taken)
+        "429":
+          description: Rate limit exceeded
+        "500":
+          description: Internal error
+        "503":
+          description: Wallet sign-in is not configured
+
+  /v1/control/auth/login:
+    post:
+      summary: Verify wallet signature and issue HttpOnly browser session cookie
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chain, address, nonce, issued_at_ms, expires_at_ms, sig_b64]
+              properties:
+                chain: { type: string, enum: [base, solana] }
+                address: { type: string }
+                nonce: { type: string }
+                issued_at_ms: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                expires_at_ms: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                sig_b64: { type: string }
+                role: { type: string, enum: [buyer, provider], default: buyer }
+                create_account:
+                  type: boolean
+                  default: false
+                  description: Open a buyer account if this wallet has none. Base wallets only.
+      responses:
+        "200":
+          description: Session created with CSRF token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account_id, role, csrf_token, created]
+                properties:
+                  account_id: { type: string }
+                  role: { type: string }
+                  csrf_token: { type: string }
+                  created: { type: boolean, description: This sign-in opened the account }
+        "400":
+          description: Request could not be read, the role is unknown, or a new buyer's wallet is not on Base (base_wallet_only)
+        "401":
+          description: Invalid wallet login signature
+        "403":
+          description: Request came from another website (forbidden), or the wallet can't be used (address_restricted)
+        "404":
+          description: The wallet has no account with this role
+        "429":
+          description: Too many new accounts from this network
+        "500":
+          description: Internal error
+        "503":
+          description: Wallet sign-in is not configured
+
+  /v1/control/auth/logout:
+    post:
+      summary: Revoke active browser session cookie (requires CSRF)
+      responses:
+        "200":
+          description: Logged out
+
+  /v1/control/auth/session:
+    get:
+      summary: Inspect current HttpOnly browser session metadata
+      responses:
+        "200":
+          description: Active browser session
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account_id, role, expires_at_ms, receipts_through_ms]
+                properties:
+                  account_id: { type: string }
+                  role: { type: string }
+                  expires_at_ms: { type: integer }
+                  receipts_through_ms: { type: integer }
+        "401":
+          description: No active session
+
+  /v1/control/auth/refresh:
+    post:
+      summary: Rotate browser session cookie and issue fresh CSRF token (strict same-origin, fail-closed)
+      responses:
+        "200":
+          description: Rotated session with fresh CSRF token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account_id, role, csrf_token]
+                properties:
+                  account_id: { type: string }
+                  role: { type: string }
+                  csrf_token: { type: string }
+        "401":
+          description: Invalid or expired session
+        "403":
+          description: Cross-origin refresh rejected
+
+  /v1/control/buyers/register:
+    post:
+      summary: Permissionless buyer wallet registration
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chain, address, nonce, issued_at_ms, expires_at_ms, sig_b64]
+              properties:
+                chain: { type: string, enum: [base, solana] }
+                address: { type: string }
+                nonce: { type: string }
+                issued_at_ms: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                expires_at_ms: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                sig_b64: { type: string }
+                deposit_address: { type: string }
+                plan: { type: string, enum: [free, payg] }
+      responses:
+        "201":
+          description: Buyer account created
+        "400":
+          description: Invalid request body or parameters
+        "403":
+          description: Address restricted
+
+  /v1/control/buyers/me:
+    get:
+      summary: Read buyer account balance, deposits, jobs, and non-secret API key metadata
+      responses:
+        "200":
+          description: Buyer console summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [account, balance_nanos, pending_debits_nanos, receipts_through_ms, deposits, money, jobs, api_keys]
+                properties:
+                  account: { type: object }
+                  balance_nanos: { type: integer }
+                  pending_debits_nanos: { type: integer }
+                  receipts_through_ms: { type: integer }
+                  deposits:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        DepositID: { type: string }
+                        ChainIDOrCluster: { type: string }
+                        TxHashOrSig: { type: string }
+                        LogOrIxIndex: { type: integer }
+                        BuyerAccountID: { type: string }
+                        RecipientAddress: { type: string }
+                        Memo: { type: string }
+                        AmountAtomic: { type: integer }
+                        AmountNanos: { type: integer }
+                        OpGroupID: { type: string }
+                        FinalizedAtMs: { type: integer }
+                        finality_state: { type: string, enum: [pending_finality, finalized, reorged] }
+                        block_number: { type: integer }
+                        block_hash: { type: string }
+                  money: { $ref: "#/components/schemas/BuyerMoney" }
+                  jobs: { type: array, items: { type: object } }
+                  api_keys: { type: array, items: { type: object } }
+        "401":
+          description: Buyer authentication required
+        "503":
+          description: Ledger temporarily unavailable
+
+  /v1/control/buyers/link-wallet/nonce:
+    post:
+      summary: Issue a single-use Base wallet linking challenge for the signed-in buyer (session+CSRF only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address]
+              properties:
+                address: { type: string }
+      responses:
+        "200":
+          description: Challenge issued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nonce, message, address, issued_at_ms, expires_at_ms]
+                properties:
+                  nonce: { type: string }
+                  message: { type: string }
+                  address: { type: string }
+                  issued_at_ms: { type: integer }
+                  expires_at_ms: { type: integer }
+        "400":
+          description: Invalid Base address
+        "401":
+          description: Buyer session and CSRF required
+        "409":
+          description: Account or wallet already linked (wallet_already_linked)
+        "429":
+          description: Rate limit exceeded
+        "500":
+          description: Internal error
+        "503":
+          description: Wallet linking not configured
+
+  /v1/control/buyers/link-wallet:
+    post:
+      summary: Verify a Base wallet signature and link it to the signed-in buyer account (session+CSRF only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [address, nonce, issued_at_ms, expires_at_ms, sig_b64]
+              properties:
+                address: { type: string }
+                nonce: { type: string }
+                issued_at_ms: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                expires_at_ms: { type: integer, minimum: 1, maximum: 9007199254740991 }
+                sig_b64: { type: string }
+      responses:
+        "200":
+          description: Base wallet linked to the existing buyer account
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [buyer_account_id, chain, address, deposit_address_or_ata, plan, wallet_linked, created_at_ms]
+                properties:
+                  buyer_account_id: { type: string }
+                  chain: { type: string }
+                  address: { type: string }
+                  deposit_address_or_ata: { type: string }
+                  plan: { type: string }
+                  wallet_linked: { type: boolean }
+                  created_at_ms: { type: integer }
+        "400":
+          description: Invalid request or expired challenge
+        "401":
+          description: Buyer session, CSRF, or valid signature required
+        "403":
+          description: Wallet restricted (address_restricted)
+        "409":
+          description: Account or wallet already linked (wallet_already_linked)
+        "429":
+          description: Rate limit exceeded
+        "503":
+          description: Wallet linking not configured
+
+  /v1/control/buyers/refunds:
+    post:
+      summary: Ask for unused balance back, to the wallet of the account (session+CSRF only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount_atomic]
+              properties:
+                amount_atomic: { type: integer, minimum: 1, maximum: 9007199254740, description: USDC with 6 decimals }
+      responses:
+        "201":
+          description: The request is stored and waits for approval
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RefundRequest" }
+        "400":
+          description: The amount is too small (refund_too_small) or too large (refund_too_large), or the wallet is not on Base (wrong_chain)
+        "401":
+          description: Buyer session and CSRF required
+        "409":
+          description: Another refund is still open (refund_open)
+        "429":
+          description: Rate limit exceeded, or too many refund requests in a day
+        "503":
+          description: Ledger temporarily unavailable
+
+  /v1/control/buyers/refunds/{request_id}:
+    delete:
+      summary: Cancel a refund request that has not been taken up yet (session+CSRF only)
+      parameters:
+        - name: request_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Request cancelled
+        "401":
+          description: Buyer session and CSRF required
+        "409":
+          description: The request is not open (refund_not_open)
+        "429":
+          description: Rate limit exceeded
+
+  /v1/control/buyers/api-keys:
+    post:
+      summary: Mint a new buyer API key (session+CSRF only; plaintext returned once)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                preset_id: { type: string, maxLength: 64 }
+                guardrail_id: { type: string, maxLength: 64 }
+                max_cap_nanos: { type: integer, minimum: 0, maximum: 9007199254740991, description: The most one request with this key may cost; 0 means no limit of its own }
+      responses:
+        "201":
+          description: Created buyer API key
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key_id, api_key, prefix, max_cap_nanos, created_at_ms]
+                properties:
+                  key_id: { type: string }
+                  api_key: { type: string }
+                  prefix: { type: string }
+                  preset_id: { type: string }
+                  guardrail_id: { type: string }
+                  max_cap_nanos: { type: integer }
+                  created_at_ms: { type: integer }
+        "401":
+          description: Buyer session and CSRF required
+
+  /v1/control/buyers/api-keys/{key_id}:
+    delete:
+      summary: Revoke an owned buyer API key (session+CSRF only)
+      parameters:
+        - name: key_id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: API key revoked
+        "401":
+          description: Buyer session and CSRF required
+        "404":
+          description: Key not found
+
+  /v1/control/providers/hosted/presets:
+    get:
+      summary: List 1-click Hosted Simple Mode provider presets
+      responses:
+        "200":
+          description: Provider presets
+
+  /v1/control/providers/hosted/offers/{offer_uuid}:
+    patch:
+      summary: Update price, concurrency, or pause state of a hosted offer
+      description: >-
+        Changing only price or concurrency on an offline offer saves the new terms without a live check.
+        The offer is listed again after its next passing check. Send the current terms to check and resume at once.
+      parameters:
+        - name: offer_uuid
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Hosted offer updated
+        "409":
+          description: Offer revision conflict
+    delete:
+      summary: Delete an owned hosted offer
+      parameters:
+        - name: offer_uuid
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Hosted offer deleted
+
+  /v1/control/providers/me:
+    get:
+      summary: Read provider profile, hosted offers, alert targets, signing keys, and payout history
+      responses:
+        "200":
+          description: Provider console summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [provider, receipts_through_ms, hosted_offers, webhooks, signing_keys, payouts]
+                properties:
+                  provider: { type: object }
+                  receipts_through_ms: { type: integer }
+                  hosted_offers: { type: array, items: { type: object } }
+                  webhooks: { type: array, items: { type: object } }
+                  signing_keys: { type: array, items: { type: object } }
+                  payouts: { type: array, items: { type: object } }
+        "401":
+          description: Provider authentication required
+
+  /v1/control/providers/webhooks:
+    post:
+      summary: Register an SSRF-validated webhook or Telegram alert target for a provider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel, target_url_or_chat]
+              properties:
+                offer_uuid: { type: string, format: uuid }
+                channel: { type: string, enum: [webhook, telegram] }
+                target_url_or_chat: { type: string }
+                signing_secret: { type: string }
+                events_mask: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                enabled: { type: boolean }
+      responses:
+        "201":
+          description: Alert target registered
+        "400":
+          description: Invalid webhook URL or Telegram chat ID
+        "404":
+          description: Referenced offer_uuid not found
+        "409":
+          description: Maximum enabled webhooks reached
+
+  /v1/control/providers/webhooks/{webhook_id}:
+    delete:
+      summary: Delete an owned provider webhook or Telegram alert target
+      parameters:
+        - name: webhook_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        "200":
+          description: Webhook deleted
+        "404":
+          description: Webhook not found
+
+  /v1/control/admin/overview:
+    get:
+      summary: Strictly read-only ops and alerts overview for ops_readonly/admin sessions
+      responses:
+        "200":
+          description: Read-only ops overview
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [read_only, server_state, receipts_through_ms, market_count, offer_count, admin_halts, hard_blocks, wallet_pauses, reconciliation_checkpoints]
+                properties:
+                  read_only: { type: boolean }
+                  server_state: { type: string }
+                  receipts_through_ms: { type: integer }
+                  market_count: { type: integer }
+                  offer_count: { type: integer }
+                  admin_halts: { type: array, items: { type: object } }
+                  hard_blocks: { type: array, items: { type: object } }
+                  wallet_pauses: { type: array, items: { type: object } }
+                  reconciliation_checkpoints: { type: array, items: { type: object } }
+        "401":
+          description: Ops session required
+        "403":
+          description: Insufficient role
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    RefundRequest:
+      type: object
+      required: [request_id, amount_atomic, status, note, created_at_ms]
+      properties:
+        request_id: { type: string }
+        amount_atomic: { type: integer, description: USDC with 6 decimals }
+        status: { type: string, enum: [open, declined] }
+        note: { type: string, description: Why it was declined }
+        created_at_ms: { type: integer }
+
+    BuyerMoney:
+      type: object
+      description: Deposits and refunds of a buyer. Amounts are USDC with 6 decimals.
+      required: [deposit_state, deposit_address, deposit_min_atomic, deposit_max_atomic, held_deposits, refundable_atomic, refund_min_atomic, refunds_paused, refund_request, refunds]
+      properties:
+        deposit_state: { type: string, enum: [open, closed, paused, not_invited, wrong_chain, no_wallet, test] }
+        deposit_address: { type: string, description: Empty unless this wallet can deposit now }
+        deposit_min_atomic: { type: integer }
+        deposit_max_atomic: { type: integer }
+        held_deposits:
+          type: array
+          items:
+            type: object
+            required: [deposit_id, tx_hash, amount_atomic, status, created_at_ms]
+            properties:
+              deposit_id: { type: string }
+              tx_hash: { type: string }
+              amount_atomic: { type: integer }
+              status: { type: string, enum: [held, returning, returned] }
+              created_at_ms: { type: integer }
+        refundable_atomic: { type: integer }
+        refund_min_atomic: { type: integer }
+        refunds_paused: { type: boolean, description: Requests are taken but not paid for now }
+        refund_request:
+          oneOf:
+            - $ref: "#/components/schemas/RefundRequest"
+            - type: "null"
+        refunds: { type: array, items: { type: object } }
+
+    PayoutChain:
+      type: string
+      enum: [base_usdc, solana_usdc]
+
+    SettlementMode:
+      type: string
+      enum: [supplier_payable, prepaid_upstream, externally_invoiced]
+
+    SupplyClass:
+      type: string
+      enum: [promo, spot, fallback]
+
+    FundingSource:
+      type: string
+      enum: [BUYER_HOLD, EXCHANGE_FUNDED, PROMO_ZERO, WAIVED]
+
+    TerminalState:
+      type: string
+      description: >-
+        buyer_cancel_partial means the buyer left after the provider answered. Output is zero when the buyer left
+        before the first output token; then only input is charged.
+      enum:
+        - completed
+        - partial_stream
+        - buyer_cancel_partial
+        - exchange_restart
+        - crash_partial
+        - timeout_stall
+        - buyer_slow_reader
+        - provider_error
+        - upstream_error
+        - timeout_ttft
+        - timeout_total
+        - upstream_limit_exceeded
+        - rejected_pre_output
+
+    ChargeSource:
+      type: string
+      enum:
+        - usage_reported_clamped
+        - provider_signed_receipt
+        - exchange_counted_fallback
+        - buyer_cancel_partial
+        - promo_zero
+        - waived_pre_output
+        - waived_exchange_restart
+        - orphan_exchange_funded
+
+    AdjustmentDirection:
+      type: string
+      enum: [credit_buyer, clawback_provider, credit_provider]
+
+    Pricing:
+      type: object
+      additionalProperties: false
+      required:
+        - input_micro_usd_per_mtok
+        - cache_read_micro_usd_per_mtok
+        - cache_write_short_micro_usd_per_mtok
+        - cache_write_long_micro_usd_per_mtok
+        - output_micro_usd_per_mtok
+        - fixed_fee_nanos
+        - upstream_fee_bps_included
+      properties:
+        input_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_read_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_short_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_long_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        output_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        fixed_fee_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        upstream_fee_bps_included: { type: integer, minimum: 0, maximum: 10000 }
+
+    ExchangeRequestOptions:
+      type: object
+      additionalProperties: false
+      properties:
+        candidates:
+          type: object
+          additionalProperties: false
+          properties:
+            include_supply_classes:
+              type: array
+              items:
+                $ref: "#/components/schemas/SupplyClass"
+            exclude_providers:
+              type: array
+              items: { type: string }
+            prefer_providers:
+              type: array
+              items: { type: string }
+            include_new_providers: { type: boolean }
+        rank:
+          type: object
+          additionalProperties: false
+          properties:
+            mode: { type: string, enum: [cost_and_wait] }
+            wait_value_nanos_per_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        limits:
+          type: object
+          additionalProperties: false
+          properties:
+            cap_usd: { type: string }
+            price:
+              type: object
+              additionalProperties: false
+              properties:
+                input_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                cache_read_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                cache_write_short_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                cache_write_long_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                output_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                fixed_fee_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            ttft_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            min_tps: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        privacy:
+          type: object
+          additionalProperties: false
+          not:
+            required: [regions, region_routing]
+          properties:
+            min_zdr: { type: boolean }
+            data_collection: { type: string, enum: [allow, deny] }
+            require_checked_claims: { type: boolean }
+            regions:
+              type: array
+              maxItems: 64
+              items: { type: string, minLength: 1, maxLength: 32, pattern: "^[A-Za-z0-9_-]+$" }
+            region_routing:
+              type: object
+              additionalProperties: false
+              required: [mode, regions]
+              properties:
+                mode: { type: string, enum: [include, exclude] }
+                regions:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  items: { type: string, minLength: 1, maxLength: 32, pattern: "^[A-Za-z0-9_-]+$" }
+            precisions:
+              type: array
+              items: { type: string }
+        cache:
+          type: object
+          additionalProperties: false
+          properties:
+            sticky: { type: boolean }
+            price_band_bps: { type: integer, minimum: 0, maximum: 10000 }
+        session:
+          type: object
+          additionalProperties: false
+          properties:
+            conversation_id: { type: string }
+            free_only: { type: boolean }
+            include_receipt_in_stream: { type: boolean }
+
+    PromoTerms:
+      type: object
+      additionalProperties: false
+      required:
+        - sponsor
+        - promo_id
+        - shared_quota_pool_id
+        - total_requests_remaining
+        - per_buyer_daily_requests
+        - quota_reset_at_ms
+      properties:
+        sponsor: { type: string, enum: [provider] }
+        promo_id: { type: string }
+        shared_quota_pool_id: { type: string }
+        total_requests_remaining: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        per_buyer_daily_requests: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        quota_reset_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    BidV1:
+      type: object
+      additionalProperties: false
+      required:
+        - schema
+        - provider_id
+        - offer_id
+        - model_id
+        - served_model
+        - metering_profile_id
+        - supply_class
+        - publisher_mode
+        - session_nonce
+        - seq_epoch
+        - revision
+        - issued_at_ms
+        - valid_for_ms
+        - pricing
+        - media_token_cost
+        - length_band
+        - supported_features
+        - reasoning_efforts
+        - precision
+        - region
+        - data_collection
+        - firm_cap_enforced
+        - service_class
+        - capacity
+        - promo
+        - signing
+      properties:
+        schema: { const: ce-bid/v1 }
+        provider_id: { type: string, format: uuid }
+        offer_id: { type: string }
+        model_id: { type: string }
+        served_model: { type: string }
+        metering_profile_id: { type: string }
+        supply_class:
+          $ref: "#/components/schemas/SupplyClass"
+        publisher_mode: { type: string, enum: [push, pull, hosted] }
+        session_nonce: { type: string }
+        seq_epoch: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        revision: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        issued_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        valid_for_ms: { type: integer, minimum: 5000, maximum: 3600000 }
+        pricing:
+          $ref: "#/components/schemas/Pricing"
+        media_token_cost:
+          type: object
+          additionalProperties: false
+          required: [image_max_tokens_per_item]
+          properties:
+            image_max_tokens_per_item: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        length_band:
+          type: object
+          additionalProperties: false
+          required: [min_prompt_tokens, max_prompt_tokens, max_output_tokens]
+          properties:
+            min_prompt_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            max_prompt_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            max_output_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        supported_features:
+          type: array
+          items: { type: string }
+        reasoning_efforts:
+          type: array
+          items: { type: string }
+        precision: { type: string }
+        region: { type: string }
+        data_collection: { type: string, enum: [allow, deny] }
+        firm_cap_enforced: { type: boolean }
+        service_class:
+          type: object
+          additionalProperties: false
+          required: [ttft_ms, completion_ms, tps_target]
+          properties:
+            ttft_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            completion_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            tps_target: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        capacity:
+          type: object
+          additionalProperties: false
+          required: [max_concurrent_streams, max_tps]
+          properties:
+            max_concurrent_streams: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            max_tps: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        promo:
+          oneOf:
+            - $ref: "#/components/schemas/PromoTerms"
+            - type: "null"
+        signing:
+          type: object
+          additionalProperties: false
+          required: [kid, sig_b64]
+          properties:
+            kid: { type: string }
+            sig_b64: { type: string }
+
+    HostedOfferPatch:
+      type: object
+      additionalProperties: false
+      required:
+        - offer_id
+        - model_id
+        - served_model
+        - hosted_offer_revision
+        - pricing
+        - max_concurrent_streams
+        - paused
+      properties:
+        offer_id: { type: string }
+        model_id: { type: string }
+        served_model: { type: string }
+        hosted_offer_revision: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        pricing:
+          $ref: "#/components/schemas/Pricing"
+        max_concurrent_streams: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        paused: { type: boolean }
+
+    DetachedEnvelope:
+      type: object
+      additionalProperties: false
+      required: [schema, kid, raw_jcs_b64, sig_b64]
+      properties:
+        schema:
+          type: string
+          enum:
+            - ce-receipt-core/v1
+            - ce-receipt-buyer/v1
+            - ce-receipt-provider/v1
+            - ce-receipt-adjustment/v1
+        kid: { type: string }
+        raw_jcs_b64: { type: string }
+        sig_b64: { type: string }
+
+    ReceiptUsage:
+      type: object
+      additionalProperties: false
+      required:
+        - prompt_tokens
+        - uncached_input_tokens
+        - cache_read_tokens
+        - cache_write_short_tokens
+        - cache_write_long_tokens
+        - visible_output_tokens
+        - reasoning_output_tokens
+        - clamped_uncached_input_tokens
+        - clamped_cache_read_tokens
+        - clamped_cache_write_short_tokens
+        - clamped_cache_write_long_tokens
+        - clamped_visible_output_tokens
+        - clamped_reasoning_output_tokens
+      properties:
+        prompt_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        uncached_input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_read_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_short_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_long_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        visible_output_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        reasoning_output_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        clamped_uncached_input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        clamped_cache_read_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        clamped_cache_write_short_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        clamped_cache_write_long_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        clamped_visible_output_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        clamped_reasoning_output_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    ReceiptSplit:
+      type: object
+      additionalProperties: false
+      required:
+        - input_nanos
+        - cache_read_nanos
+        - cache_write_short_nanos
+        - cache_write_long_nanos
+        - output_nanos
+        - fixed_fee_nanos
+      properties:
+        input_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_read_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_short_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_long_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        output_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        fixed_fee_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    ReceiptCharge:
+      type: object
+      additionalProperties: false
+      required:
+        - funding_source
+        - fee_bps
+        - raw_supplier_nanos
+        - raw_fee_nanos
+        - raw_total_nanos
+        - buyer_debit_nanos
+        - exchange_funding_nanos
+        - supplier_credit_nanos
+        - fee_nanos
+        - cap_held_nanos
+      properties:
+        funding_source:
+          $ref: "#/components/schemas/FundingSource"
+        fee_bps: { type: integer, minimum: 0, maximum: 10000 }
+        raw_supplier_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        raw_fee_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        raw_total_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        buyer_debit_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        exchange_funding_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        supplier_credit_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        fee_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cap_held_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    ReceiptService:
+      type: object
+      additionalProperties: false
+      required: [ttft_ms, total_ms, tps_observed_milli]
+      properties:
+        ttft_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        total_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        tps_observed_milli: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+
+    ReceiptAnswerChecks:
+      type: object
+      additionalProperties: false
+      required: [empty_answer, tool_call_status, structured_output_status, reasoning_dropped]
+      properties:
+        empty_answer: { type: boolean }
+        tool_call_status: { type: string, enum: [ok, failed, na] }
+        structured_output_status: { type: string, enum: [ok, failed, na] }
+        reasoning_dropped: { type: boolean }
+
+    BuyerPrice:
+      type: object
+      additionalProperties: false
+      required:
+        - input_display_nanos
+        - cache_read_display_nanos
+        - cache_write_short_display_nanos
+        - cache_write_long_display_nanos
+        - output_display_nanos
+        - fixed_fee_display_nanos
+        - cap_reduction_nanos
+        - fee_rounding_nanos
+        - total_nanos
+      properties:
+        input_display_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_read_display_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_short_display_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_write_long_display_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        output_display_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        fixed_fee_display_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cap_reduction_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        fee_rounding_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        total_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    ReceiptCoreV1:
+      type: object
+      additionalProperties: false
+      required:
+        - job_id
+        - award_id
+        - operation_group_id
+        - settled_at_ms
+        - execution_epoch
+        - exchange_seq
+        - buyer_ref
+        - provider_id
+        - provider_slug
+        - offer_id
+        - metering_profile_id
+        - bid_sig_sha256
+        - request_meta_sha256
+        - match_audit_sha256
+        - effective_max_tokens
+        - model_id
+        - served_model
+        - supply_class
+        - firm_cap_enforced
+        - terminal_state
+        - charge_source
+        - usage
+        - split
+        - charge
+        - service
+        - answer_checks
+      properties:
+        job_id: { type: string, format: uuid }
+        award_id: { type: string, format: uuid }
+        operation_group_id: { type: string, format: uuid }
+        settled_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        execution_epoch: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        exchange_seq: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        buyer_ref: { type: string }
+        provider_id: { type: string, format: uuid }
+        provider_slug: { type: string }
+        offer_id: { type: string }
+        metering_profile_id: { type: string }
+        bid_sig_sha256: { type: string }
+        request_meta_sha256: { type: string }
+        match_audit_sha256: { type: string }
+        effective_max_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        model_id: { type: string }
+        served_model: { type: string }
+        supply_class:
+          $ref: "#/components/schemas/SupplyClass"
+        firm_cap_enforced: { type: boolean }
+        terminal_state:
+          $ref: "#/components/schemas/TerminalState"
+        charge_source:
+          $ref: "#/components/schemas/ChargeSource"
+        usage: { $ref: "#/components/schemas/ReceiptUsage" }
+        split: { $ref: "#/components/schemas/ReceiptSplit" }
+        charge: { $ref: "#/components/schemas/ReceiptCharge" }
+        service: { $ref: "#/components/schemas/ReceiptService" }
+        answer_checks: { $ref: "#/components/schemas/ReceiptAnswerChecks" }
+
+    ReceiptBuyerV1:
+      type: object
+      additionalProperties: false
+      required:
+        - core_sha256
+        - buyer_account_id
+        - tag
+        - buyer_limit_nanos
+        - authorized_nanos
+        - buyer_price
+      properties:
+        core_sha256: { type: string }
+        buyer_account_id: { type: string, format: uuid }
+        tag: { type: [string, "null"], maxLength: 64 }
+        buyer_limit_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        authorized_nanos: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        buyer_price: { $ref: "#/components/schemas/BuyerPrice" }
+
+    ReceiptProviderV1:
+      type: object
+      additionalProperties: false
+      required:
+        - core_sha256
+        - upstream_offer_id
+        - notice_epoch
+        - notice_seq
+        - settlement_mode
+        - sub_provider_slug
+        - upstream_fee_bps_included
+      properties:
+        core_sha256: { type: string }
+        upstream_offer_id: { type: [string, "null"] }
+        notice_epoch: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        notice_seq: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        settlement_mode: { $ref: "#/components/schemas/SettlementMode" }
+        sub_provider_slug: { type: [string, "null"] }
+        upstream_fee_bps_included: { type: integer, minimum: 0, maximum: 10000 }
+
+    ReceiptAdjustmentV1:
+      type: object
+      additionalProperties: false
+      required:
+        - adjustment_id
+        - operation_group_id
+        - created_at_ms
+        - original_job_id
+        - original_core_sha256
+        - direction
+        - amount_nanos
+        - reason_code
+        - ticket_ref
+      properties:
+        adjustment_id: { type: string, format: uuid }
+        operation_group_id: { type: string, format: uuid }
+        created_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        original_job_id: { type: string, format: uuid }
+        original_core_sha256: { type: string }
+        direction: { $ref: "#/components/schemas/AdjustmentDirection" }
+        amount_nanos: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        reason_code: { type: string }
+        ticket_ref: { type: [string, "null"] }
+
+    ReceiptBundle:
+      type: object
+      required: [core_env, buyer_env]
+      properties:
+        core_env: { $ref: "#/components/schemas/DetachedEnvelope" }
+        buyer_env: { $ref: "#/components/schemas/DetachedEnvelope" }
+        provider_env: { $ref: "#/components/schemas/DetachedEnvelope" }
+
+    X402Challenge:
+      type: object
+      additionalProperties: false
+      required: [x402_quote_id, expires_at_ms, amount_atomic, networks]
+      properties:
+        x402_quote_id: { type: string }
+        expires_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        amount_atomic: { type: integer, minimum: 1, maximum: 9007199254740991 }
+        networks:
+          type: array
+          items:
+            $ref: "#/components/schemas/PayoutChain"
+
+    MarketSummary:
+      type: object
+      required: [model_id, offer_count, has_free]
+      properties:
+        model_id: { type: string }
+        best_price_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        offer_count: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        affiliation_group_count: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        has_free: { type: boolean }
+
+    PublicOffer:
+      type: object
+      required: [offer_id, provider_slug, display_name, trust_tier, status_badge, model_id, valid_until_ms]
+      properties:
+        offer_id: { type: string }
+        provider_slug: { type: string }
+        display_name: { type: string }
+        logo_url: { type: [string, "null"] }
+        trust_tier: { type: string, enum: [new, verified, restricted] }
+        reid_status: { type: string }
+        status_badge: { type: string, enum: [ready, restricted] }
+        model_id: { type: string }
+        region: { type: string }
+        precision: { type: string }
+        max_context_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        max_output_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        supply_class: { type: string }
+        is_free: { type: boolean }
+        input_all_in_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        cache_read_all_in_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        output_all_in_micro_usd_per_mtok: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        out_in_ratio: { type: [number, "null"] }
+        free_quota_remaining: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        free_per_buyer_daily: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        free_reset_at_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        zero_retention: { type: string, enum: [checked, declared, in_review, lapsed, unknown] }
+        no_training: { type: string, enum: [checked, declared, in_review, lapsed, unknown] }
+        soc2: { type: string, enum: [checked, declared, in_review, lapsed, unknown] }
+        iso27001: { type: string, enum: [checked, declared, in_review, lapsed, unknown] }
+        hipaa: { type: string, enum: [checked, declared, in_review, lapsed, unknown] }
+        ttft_p50_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        ttft_p95_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        tps_p50: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        declared_ttft_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        declared_tps: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        max_concurrent_streams: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        max_tps: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        supported_features:
+          type: array
+          items: { type: string }
+        verified_capabilities:
+          type: array
+          items: { type: string }
+        degraded_capabilities:
+          type: array
+          items: { type: string }
+        uptime_24h_pct: { type: [number, "null"] }
+        uptime_bars:
+          type: array
+          items: { type: string, enum: [up, degraded, down, unknown] }
+        distinct_buyers_24h: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        updated_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        valid_until_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    OfferVerificationReceiptSummary:
+      type: object
+      additionalProperties: false
+      required:
+        - receipt_id
+        - offer_id
+        - model_id
+        - trigger
+        - l1_fingerprint_status
+        - l1_logprobs_status
+        - l2_status
+        - l2_leak_verdict
+        - l3_status
+        - l4_verified
+        - l4_stripped
+        - overall_verdict
+        - created_at_ms
+      properties:
+        receipt_id: { type: string }
+        offer_id: { type: string }
+        model_id: { type: string }
+        trigger: { type: string, enum: [admission, canary, manual, l3_benchmark] }
+        l1_fingerprint_status: { type: string }
+        l1_logprobs_status: { type: string }
+        l1_l1_drift: { type: [number, "null"] }
+        l2_status: { type: string }
+        l2_leak_verdict: { type: string }
+        l3_status: { type: string }
+        l3_summary:
+          type: object
+          additionalProperties: false
+          required:
+            - prompts
+            - trials
+            - on_pass_bps
+            - off_pass_bps
+            - off_supported
+            - enforce
+          properties:
+            prompts: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            trials: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            on_pass_bps: { type: integer, minimum: 0, maximum: 10000 }
+            off_pass_bps: { type: integer, minimum: 0, maximum: 10000 }
+            off_supported: { type: boolean }
+            enforce: { type: string, enum: [shadow, enforce] }
+        l4_verified:
+          type: array
+          items: { type: string }
+        l4_stripped:
+          type: array
+          items: { type: string }
+        cache_stats:
+          type: array
+          items:
+            $ref: "#/components/schemas/CacheBucketMaturity"
+        overall_verdict: { type: string, enum: [PASS, UNVERIFIED, QUARANTINED, WARN] }
+        created_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    CacheBucketMaturity:
+      type: object
+      additionalProperties: false
+      required:
+        - bucket
+        - samples
+        - mature
+      properties:
+        bucket: { type: string, enum: ["<10s", "10-30s", "30-60s", "1-5m", ">5m"] }
+        samples: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        mature: { type: boolean }
+        hit_rate_bps: { type: integer, minimum: 0, maximum: 10000 }
+
+    PromotionItem:
+      type: object
+      additionalProperties: false
+      required:
+        - offer_id
+        - provider_slug
+        - promo_id
+        - model_id
+        - total_remaining_requests
+        - quota_reset_at_ms
+      properties:
+        offer_id: { type: string }
+        provider_slug: { type: string }
+        promo_id: { type: string }
+        model_id: { type: string }
+        total_remaining_requests: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        per_buyer_remaining_requests: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        quota_reset_at_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    DryRunResponse:
+      type: object
+      required: [advisory, non_reserving, eligible, excluded]
+      properties:
+        advisory: { type: boolean }
+        non_reserving: { type: boolean }
+        eligible:
+          type: array
+          items:
+            type: object
+        excluded:
+          type: array
+          items:
+            type: object
+            required: [offer_id, reason]
+            properties:
+              offer_id: { type: string }
+              reason: { type: string }
+
+    PublicKeyEntry:
+      type: object
+      additionalProperties: false
+      required: [kid, purpose, pubkey_b64, not_before_ms, not_after_ms, revoked_at_ms, compromised_at_ms, status]
+      properties:
+        kid: { type: string }
+        purpose: { type: string, enum: [bid, receipt, both] }
+        pubkey_b64: { type: string }
+        not_before_ms: { type: integer, minimum: 0, maximum: 9007199254740991 }
+        not_after_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        revoked_at_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        compromised_at_ms: { type: [integer, "null"], minimum: 0, maximum: 9007199254740991 }
+        status: { type: string, enum: [active, retired, compromised] }
+
+    AnthropicMessagesResponse:
+      type: object
+      required: [id, type, role, content, usage]
+      properties:
+        id: { type: string }
+        type: { type: string }
+        role: { type: string }
+        model: { type: string }
+        content:
+          type: array
+          items: { type: object }
+        usage:
+          type: object
+          properties:
+            input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            output_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            cache_read_input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            cache_creation_input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+            cache_creation:
+              type: object
+              properties:
+                ephemeral_5m_input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                ephemeral_1h_input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+
+    CountTokensResponse:
+      type: object
+      additionalProperties: false
+      required: [input_tokens]
+      properties:
+        input_tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
