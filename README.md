@@ -14,6 +14,7 @@ Malibu Exchange is an open compute orderbook for AI inference. It exposes OpenAI
 - `presets/` — Ready-to-use coding-agent setup guides and config files (Native Code, Claude Code, Codex, OpenCode, Cline, Roo Code, Goose, Aider, Continue, Qwen Code, Cursor). See [`presets/README.md`](presets/README.md).
 - `packages/ts` — TypeScript SDK: offline Ed25519 receipt/bid verifier and typed HTTP client (zero heavy runtime dependencies, Node.js 20+). See [`packages/ts/README.md`](packages/ts/README.md).
 - `packages/python` — Python SDK: typed models, offline Ed25519 receipt/bid verifier and stdlib HTTP client (`cryptography` only). See [`packages/python/README.md`](packages/python/README.md).
+- `tools/malibu-probe` — Zero-dependency Node.js 20+ CLI to test any OpenAI- or Anthropic-compatible provider endpoint locally before listing on Malibu Exchange. See [`tools/malibu-probe/README.md`](tools/malibu-probe/README.md).
 
 ## Quickstart
 
@@ -37,7 +38,7 @@ curl -sS https://exchange.malibu.tech/v1/exchange/markets | jq .
 
 You can test coding agents against the capped daily free tier on `deepseek-v4.1-flash-1214` by signing in at `https://exchange.malibu.tech` and sending `X-CE-Free-Only: true`.
 
- ## Rust SDK
+## Rust SDK
 
 ```bash
 cd crates/malibu-exchange-rs
@@ -52,9 +53,18 @@ cd packages/ts && npm ci && npm test
 cd packages/python && python -m pip install cryptography && PYTHONPATH=src python -m unittest discover -s tests -v
 ```
 
+## Provider Compatibility Self-Tester (`malibu-probe`)
+
+```bash
+MALIBU_PROBE_API_KEY="$PROVIDER_API_KEY" \
+node tools/malibu-probe/bin/malibu-probe.mjs \
+  --base-url https://api.example-provider.com/v1 \
+  --model my-model
+```
+
 ## Contributing
 
-Check the open [Issues](https://github.com/MalibuAI/malibu-exchange-sdk/issues) for starter tasks (Rust SDK and offline receipt verifier, TypeScript/Python SDKs, `malibu-probe` local provider self-tester, and coding-agent presets). Submit a solid PR and get it merged to receive a free `$29` Malibu Unlimited Plan. See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.
+Check the open [Issues](https://github.com/MalibuAI/malibu-exchange-sdk/issues) for starter tasks (MCP server, Go SDK, `malibu-bench` CLI, and Mode B Pull starter kit). Submit a solid PR and get it merged to receive a free `$29` Malibu Unlimited Plan. See [CONTRIBUTING.md](./CONTRIBUTING.md) for details.
 
 ## License
 
