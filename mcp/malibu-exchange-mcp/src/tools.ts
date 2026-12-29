@@ -4,13 +4,21 @@ import {
   isPlainObject,
   verifyReceiptBundle,
 } from "../../../packages/ts/src/index.js";
-import { getJson, type FetchLike } from "./http.js";
+import { getJson, type FetchLike, type HttpLimits } from "./http.js";
 
 /** Shared runtime configuration for the MCP tools. */
 export interface ToolContext {
   baseUrl: string;
   fetchImpl?: FetchLike;
   now?: () => number;
+  /** Per-request timeout in ms (default 15000). */
+  timeoutMs?: number;
+  /** Maximum upstream response body size in bytes (default 4 MiB). */
+  maxResponseBytes?: number;
+}
+
+function limits(ctx: ToolContext): HttpLimits {
+  return { timeoutMs: ctx.timeoutMs, maxResponseBytes: ctx.maxResponseBytes };
 }
 
 /** One MCP tool descriptor (name, description, JSON Schema input). */
@@ -142,7 +150,7 @@ function parseJsonInput(value: unknown, name: string): unknown {
 }
 
 async function listMarkets(ctx: ToolContext): Promise<unknown> {
-  const data = await getJson(ctx.baseUrl, "/v1/exchange/markets", ctx.fetchImpl);
+  const data = await getJson(ctx.baseUrl, "/v1/exchange/markets", ctx.fetchImpl, limits(ctx));
   if (!Array.isArray(data)) {
     throw new Error("unexpected /v1/exchange/markets response: expected a JSON array");
   }
@@ -152,7 +160,7 @@ async function listMarkets(ctx: ToolContext): Promise<unknown> {
 async function listOffers(ctx: ToolContext, args: Record<string, unknown>): Promise<unknown> {
   const model = requireString(args, "model");
   const query = new URLSearchParams({ model }).toString();
-  const data = await getJson(ctx.baseUrl, `/v1/exchange/offers?${query}`, ctx.fetchImpl);
+  const data = await getJson(ctx.baseUrl, `/v1/exchange/offers?${query}`, ctx.fetchImpl, limits(ctx));
   if (!Array.isArray(data)) {
     throw new Error("unexpected /v1/exchange/offers response: expected a JSON array");
   }
@@ -160,7 +168,7 @@ async function listOffers(ctx: ToolContext, args: Record<string, unknown>): Prom
 }
 
 async function getStandingDemand(ctx: ToolContext): Promise<unknown> {
-  const data = await getJson(ctx.baseUrl, "/v1/exchange/standing-demand", ctx.fetchImpl);
+  const data = await getJson(ctx.baseUrl, "/v1/exchange/standing-demand", ctx.fetchImpl, limits(ctx));
   if (!isPlainObject(data)) {
     throw new Error("unexpected /v1/exchange/standing-demand response: expected a JSON object");
   }
@@ -173,6 +181,7 @@ async function getVerification(ctx: ToolContext, args: Record<string, unknown>):
     ctx.baseUrl,
     `/v1/exchange/offers/${encodeURIComponent(offerId)}/verification`,
     ctx.fetchImpl,
+    limits(ctx),
   );
   if (!isPlainObject(data)) {
     throw new Error("unexpected offer verification response: expected a JSON object");
@@ -198,6 +207,7 @@ async function verifyReceipt(ctx: ToolContext, args: Record<string, unknown>): P
       ctx.baseUrl,
       "/v1/exchange/.well-known/keys.json",
       ctx.fetchImpl,
+      limits(ctx),
     );
     ring = KeyRing.fromJson(document);
   }

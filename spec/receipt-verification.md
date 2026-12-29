@@ -67,6 +67,34 @@ Verifiers MUST enforce:
 5. `buyer_price.total_nanos <= buyer.authorized_nanos`
 6. Role isolation: `core` omits `buyer_account_id` and `tag`; `buyer` omits `upstream_offer_id`, `sub_provider_slug`, and `upstream_fee_bps_included`.
 
+## SDK Implementations
+
+Each SDK implements every rule above and is tested against the reference vectors.
+
+| Language | Location | Entry point |
+| --- | --- | --- |
+| TypeScript | `packages/ts` | `verifyReceiptBundle(ring, bundle, refTimeMs)` |
+| Python | `packages/python` | `verify_receipt_bundle(ring, bundle, ref_time_ms)` |
+| Rust | `crates/malibu-exchange-rs` | `verify_receipt_bundle(&ring, &bundle, ref_time_ms)`, CLI `malibu-verify-receipt` |
+| Go | `packages/go` | `VerifyReceiptBundleJSON(ring, bundleJSON, refTimeMS)` |
+
+Go, with the live key ring from `GET /v1/exchange/.well-known/keys.json` (no API key):
+
+```go
+client := malibuexchange.NewClient("") // public endpoint
+ring, err := client.KeyRing(ctx)
+if err != nil {
+	return err
+}
+verified, err := malibuexchange.VerifyReceiptBundleJSON(ring, bundleJSON, time.Now().UnixMilli())
+if err != nil {
+	return fmt.Errorf("invalid receipt (%s): %w", malibuexchange.ErrorCode(err), err)
+}
+fmt.Println(verified.Core.JobID, verified.Core.Charge.BuyerDebitNanos)
+```
+
+Runnable: `cd packages/go && go run ./examples/verify -bundle receipt-bundle.json` (add `-keys keys.json` to skip the key fetch).
+
 ## Reference Test Vectors
 
 Run `node vectors/verify_vectors.mjs` to validate all schemas and arithmetic rules against `vectors/receipt-v1.json`.

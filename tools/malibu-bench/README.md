@@ -4,18 +4,30 @@ Benchmark live [Malibu Exchange](https://exchange.malibu.tech) offers side by si
 
 - **What it measures:** TTFT (first streamed output token), decode tok/s, total latency, output tokens, cost per run, and whether the detached Ed25519 receipt verifies offline against `GET /v1/exchange/.well-known/keys.json`.
 - **Zero dependencies:** Node.js 20+ standard library only (`fetch`, `node:crypto`, `node:util`).
-- **Safe by default:** the API key is read only from `MALIBU_API_KEY`, is never printed or written to the report, and `--max-usd` is enforced before every request.
+- **Safe by default:** the API key is read only from `MALIBU_API_KEY`, is never printed or written to the report, and a spend cap is always on unless you opt out: `--max-usd` defaults to **`$0.50`** and is enforced before every request.
 
-## Usage
+## Quickstart: benchmark these offers yourself
+
+First run? Start with the free tier, which costs nothing:
 
 ```bash
 export MALIBU_API_KEY=<your-exchange-buyer-key>
 
+# $0 offers only
 node tools/malibu-bench/bin/malibu-bench.mjs \
-  --model deepseek-v4.1-flash-1214 \
-  --runs 3 \
-  --max-usd 0.05
+  --model deepseek-v4.1-flash-1214 --runs 3 --free-only
 ```
+
+Then compare paid offers under a small explicit cap:
+
+```bash
+node tools/malibu-bench/bin/malibu-bench.mjs \
+  --model deepseek-v4.1-flash-1214 --runs 3 --max-usd 0.05 --format markdown
+```
+
+Without any spend flag the run is capped at `$0.50`. Raise it with
+`--max-usd <usd>`; remove it only on purpose with `--no-cap` (alias
+`--no-spend-cap`), which prints a warning.
 
 `--base-url` defaults to `https://exchange.malibu.tech`.
 
@@ -29,7 +41,8 @@ node tools/malibu-bench/bin/malibu-bench.mjs \
 | `--runs <n>` | Requests per offer (default `3`). Prompts cycle through the suite across runs. |
 | `--prompt <text>` | Repeatable: customise the prompt suite (default: 3 short prompts). |
 | `--max-tokens <n>` | `max_tokens` per request (default `256`). |
-| `--max-usd <usd>` | Hard spend cap checked before every request; see below. |
+| `--max-usd <usd>` | Hard spend cap checked before every request (default `0.50`); see below. |
+| `--no-cap` | Run without a spend cap (alias `--no-spend-cap`). Cannot be combined with `--max-usd`. |
 | `--format <fmt>` | `table` (default), `markdown` or `json`. |
 | `--timeout-ms <ms>` | Per-request timeout (default `60000`). |
 | `--base-url <url>` | Exchange base URL (default `https://exchange.malibu.tech`). |

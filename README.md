@@ -70,10 +70,31 @@ node tools/malibu-probe/bin/malibu-probe.mjs \
 
 ## Offer Benchmark (`malibu-bench`)
 
+Benchmark these offers yourself. Start with `--free-only` ($0 offers), then use an explicit `--max-usd`:
+
 ```bash
-MALIBU_API_KEY="<exchange-buyer-key>" \
-node tools/malibu-bench/bin/malibu-bench.mjs \
-  --model deepseek-v4.1-flash-1214 --runs 3 --max-usd 0.05
+export MALIBU_API_KEY="<exchange-buyer-key>"
+node tools/malibu-bench/bin/malibu-bench.mjs --model deepseek-v4.1-flash-1214 --runs 3 --free-only
+node tools/malibu-bench/bin/malibu-bench.mjs --model deepseek-v4.1-flash-1214 --runs 3 --max-usd 0.05
+```
+
+Runs without a spend flag are capped at `$0.50`; `--no-cap` removes the cap explicitly.
+
+## MCP Server for Coding Agents (`malibu-exchange-mcp`)
+
+Zero-key, read-only MCP server: live markets, offers, standing demand, verification receipts and offline receipt verification from Claude Code, Claude Desktop, Cursor, OpenCode, Codex CLI, Cline and Native Code. Copy a config from [`presets/mcp/`](presets/mcp/README.md).
+
+```bash
+cd mcp/malibu-exchange-mcp && npm ci && npm run build
+claude mcp add malibu-exchange -- node "$(pwd)/bin/malibu-exchange-mcp.mjs"
+```
+
+## Offline Receipt Verification in Go
+
+```bash
+cd packages/go
+go run ./examples/verify -bundle receipt-bundle.json              # fetches public keys, verifies offline
+go run ./examples/verify -bundle receipt-bundle.json -keys keys.json  # fully offline
 ```
 
 ## Mode B Pull Provider Starter Kit
