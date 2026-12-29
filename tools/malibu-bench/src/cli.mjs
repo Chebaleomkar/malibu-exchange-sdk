@@ -5,6 +5,9 @@ import { formatReport } from "./format.mjs";
 
 export const VERSION = "0.1.0";
 
+/** Spend cap applied when neither --max-usd nor --no-cap is given. */
+export const DEFAULT_MAX_USD = "0.50";
+
 export const USAGE = `malibu-bench - benchmark live Malibu Exchange offers side by side
 
 Usage:
@@ -19,7 +22,9 @@ Options:
   --prompt <text>      Prompt text; repeat to customise the suite (default: 3 short prompts)
   --max-tokens <n>     max_tokens per request (default: 256)
   --max-usd <usd>      Hard spend cap in USD, checked before every request
-                       (free offers cost 0; unverified receipts are charged at their estimate)
+                       (default: ${DEFAULT_MAX_USD}; free offers cost 0; unverified receipts
+                       are charged at their estimate)
+  --no-cap             Run without any spend cap (alias: --no-spend-cap)
   --format <format>    table (default), markdown or json
   --timeout-ms <ms>    Per-request timeout in milliseconds (default: 60000)
   -h, --help           Show this help
@@ -50,6 +55,8 @@ export function parseCliArgs(argv, env = process.env) {
       prompt: { type: "string", multiple: true },
       "max-tokens": { type: "string", default: "256" },
       "max-usd": { type: "string" },
+      "no-cap": { type: "boolean", default: false },
+      "no-spend-cap": { type: "boolean", default: false },
       format: { type: "string", default: "table" },
       "timeout-ms": { type: "string", default: "60000" },
       help: { type: "boolean", short: "h", default: false },
@@ -92,9 +99,18 @@ export function parseCliArgs(argv, env = process.env) {
   if (!FORMATS.has(format)) {
     throw new Error(`invalid --format ${JSON.stringify(format)} (expected table, markdown or json)`);
   }
+  const noCap = values["no-cap"] === true || values["no-spend-cap"] === true;
+  if (noCap && values["max-usd"] !== undefined) {
+    throw new Error("--max-usd and --no-cap are mutually exclusive");
+  }
   let maxUsdNanos = null;
+  let capSource = "none";
   if (values["max-usd"] !== undefined) {
     maxUsdNanos = parseUsdToNanos(values["max-usd"]);
+    capSource = "flag";
+  } else if (!noCap) {
+    maxUsdNanos = parseUsdToNanos(DEFAULT_MAX_USD);
+    capSource = "default";
   }
 
   let prompts = DEFAULT_PROMPTS;
@@ -130,11 +146,23 @@ export function parseCliArgs(argv, env = process.env) {
       prompts,
       maxTokens,
       maxUsdNanos,
+      capSource,
       format,
       timeoutMs,
       exchangeKey,
     },
   };
+}
+
+/** One-line stderr note describing which spend cap is in force. */
+export function capNotice(capSource) {
+  if (capSource === "default") {
+    return `Note: spend capped at $${DEFAULT_MAX_USD} by default; pass --max-usd <usd> to change it, --free-only for $0 offers, or --no-cap to remove it.\n`;
+  }
+  if (capSource === "none") {
+    return "Warning: --no-cap given; this run has no spend cap.\n";
+  }
+  return "";
 }
 
 function collectProblems(report) {
@@ -174,6 +202,8 @@ export async function main(argv, env = process.env) {
     return { exitCode: 0, stdout: `${VERSION}\n`, stderr: "" };
   }
 
+  const notice = capNotice(parsed.ctx.capSource);
+
   try {
     const report = await runBenchmark(parsed.ctx);
     const output = formatReport(report, parsed.ctx.format);
@@ -185,15 +215,15 @@ export async function main(argv, env = process.env) {
       return {
         exitCode: 1,
         stdout: output,
-        stderr: `Warning: ${parts.join("; ")}\n`,
+        stderr: `${notice}Warning: ${parts.join("; ")}\n`,
       };
     }
-    return { exitCode: 0, stdout: output, stderr: "" };
+    return { exitCode: 0, stdout: output, stderr: notice };
   } catch (error) {
     return {
       exitCode: 1,
       stdout: "",
-      stderr: `Error: ${error instanceof Error ? error.message : String(error)}\n`,
+      stderr: `${notice}Error: ${error instanceof Error ? error.message : String(error)}\n`,
     };
   }
 }

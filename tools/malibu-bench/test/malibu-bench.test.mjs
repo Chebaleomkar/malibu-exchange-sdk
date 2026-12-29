@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { estimateRunCostNanos, formatUsdNanos, parseUsdToNanos } from "../src/bench.mjs";
-import { main } from "../src/cli.mjs";
+import { DEFAULT_MAX_USD, main, parseCliArgs } from "../src/cli.mjs";
 import { verifyReceiptBundle } from "../src/verify.mjs";
 import { TEST_API_KEY, TEST_MODEL, startMockExchange } from "./mock-server.mjs";
 
@@ -92,7 +92,8 @@ test("benchmarks all ready offers, pins each request and verifies receipts", asy
     { MALIBU_API_KEY: TEST_API_KEY },
   );
   assert.equal(result.exitCode, 0, result.stderr);
-  assert.equal(result.stderr, "");
+  // No spend flag given: the safe default cap applies and is announced.
+  assert.match(result.stderr, /spend capped at \$0\.50 by default/);
   assert.ok(!result.stdout.includes(TEST_API_KEY), "API key leaked to stdout");
   assert.match(result.stdout, /offer-cheap/);
   assert.match(result.stdout, /offer-free/);
@@ -382,4 +383,70 @@ test("bin script prints the table, hides the API key and exits 0", async (t) => 
   assert.match(stdout, /Malibu Exchange benchmark/);
   assert.match(stdout, /offer-cheap/);
   assert.ok(!stdout.includes(TEST_API_KEY));
+});
+
+test("spend cap defaults to $0.50 and can be overridden or removed explicitly", () => {
+  const env = { MALIBU_API_KEY: TEST_API_KEY };
+  const base = ["--model", TEST_MODEL];
+
+  const byDefault = parseCliArgs(base, env).ctx;
+  assert.equal(DEFAULT_MAX_USD, "0.50");
+  assert.equal(byDefault.maxUsdNanos, 500_000_000n);
+  assert.equal(byDefault.capSource, "default");
+
+  const explicit = parseCliArgs([...base, "--max-usd", "0.05"], env).ctx;
+  assert.equal(explicit.maxUsdNanos, 50_000_000n);
+  assert.equal(explicit.capSource, "flag");
+
+  const raised = parseCliArgs([...base, "--max-usd", "5"], env).ctx;
+  assert.equal(raised.maxUsdNanos, 5_000_000_000n);
+
+  for (const flag of ["--no-cap", "--no-spend-cap"]) {
+    const uncapped = parseCliArgs([...base, flag], env).ctx;
+    assert.equal(uncapped.maxUsdNanos, null, flag);
+    assert.equal(uncapped.capSource, "none", flag);
+  }
+
+  const freeOnly = parseCliArgs([...base, "--free-only"], env).ctx;
+  assert.equal(freeOnly.freeOnly, true);
+  assert.equal(freeOnly.maxUsdNanos, 500_000_000n, "--free-only keeps the default cap as a backstop");
+
+  assert.throws(() => parseCliArgs([...base, "--no-cap", "--max-usd", "1"], env), /mutually exclusive/);
+});
+
+test("default cap is enforced end to end and reported in JSON", async (t) => {
+  const mock = await startMockExchange();
+  t.after(() => mock.close());
+  const result = await main(
+    ["--base-url", mock.baseUrl, "--model", TEST_MODEL, "--runs", "1", "--max-tokens", "16", "--format", "json"],
+    { MALIBU_API_KEY: TEST_API_KEY },
+  );
+  assert.equal(result.exitCode, 0, result.stderr);
+  const report = JSON.parse(result.stdout);
+  assert.equal(report.maxUsd, "0.5");
+  assert.match(result.stderr, /--no-cap to remove it/);
+});
+
+test("--no-cap runs uncapped with a warning; --free-only only touches $0 offers", async (t) => {
+  const mock = await startMockExchange();
+  t.after(() => mock.close());
+  const uncapped = await main(
+    ["--base-url", mock.baseUrl, "--model", TEST_MODEL, "--runs", "1", "--no-cap", "--format", "json"],
+    { MALIBU_API_KEY: TEST_API_KEY },
+  );
+  assert.equal(uncapped.exitCode, 0, uncapped.stderr);
+  assert.equal(JSON.parse(uncapped.stdout).maxUsd, null);
+  assert.match(uncapped.stderr, /no spend cap/);
+
+  mock.requests.length = 0;
+  const free = await main(
+    ["--base-url", mock.baseUrl, "--model", TEST_MODEL, "--runs", "1", "--free-only", "--format", "json"],
+    { MALIBU_API_KEY: TEST_API_KEY },
+  );
+  assert.equal(free.exitCode, 0, free.stderr);
+  const pins = mock.requests
+    .filter((request) => request.path === "/v1/chat/completions")
+    .map((request) => request.headers["x-ce-pin-offer"]);
+  assert.ok(pins.length > 0);
+  assert.ok(pins.every((pin) => pin === "offer-free"), `unexpected pins ${pins}`);
 });
