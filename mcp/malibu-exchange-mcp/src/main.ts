@@ -1,12 +1,17 @@
 import { createInterface } from "node:readline";
 
+import { parsePositiveInt } from "./http.js";
 import { createServer } from "./server.js";
 
 const DEFAULT_BASE_URL = "https://exchange.malibu.tech";
 
 const baseUrl =
   process.env["MALIBU_EXCHANGE_BASE_URL"]?.trim() || DEFAULT_BASE_URL;
-const server = createServer({ baseUrl });
+const server = createServer({
+  baseUrl,
+  timeoutMs: parsePositiveInt(process.env["MALIBU_EXCHANGE_TIMEOUT_MS"]),
+  maxResponseBytes: parsePositiveInt(process.env["MALIBU_EXCHANGE_MAX_RESPONSE_BYTES"]),
+});
 
 function send(message: unknown): void {
   process.stdout.write(`${JSON.stringify(message)}\n`);

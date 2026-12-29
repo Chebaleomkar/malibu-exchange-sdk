@@ -1,0 +1,3 @@
+[mcp_servers.malibu-exchange]
+command = "node"
+args = ["/absolute/path/to/mcp/malibu-exchange-mcp/bin/malibu-exchange-mcp.mjs"]

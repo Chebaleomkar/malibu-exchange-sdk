@@ -6,6 +6,7 @@ Copy-pasteable configuration for pointing coding agents at
 - [Exchange basics](#exchange-basics) — endpoints, auth, headers, free tier, pinning an offer
 - [Compatibility matrix](#compatibility-matrix) — which clients can send `X-CE-*` headers
 - [Presets](#presets) — one folder per client
+- [MCP presets](mcp/README.md) — zero-key `malibu-exchange-mcp` configs for Claude Code, Claude Desktop, Cursor, OpenCode, Codex CLI, Cline and Native Code
 
 Every snippet follows the client's official documentation and the
 `spec/openapi.yaml` contract in this repository. No real API keys are
@@ -125,6 +126,7 @@ forced from those clients.
 
 ## Presets
 
+- [mcp/](mcp/README.md) — **no API key needed**: add the read-only `malibu-exchange-mcp` server (live markets, offers, verification receipts, offline receipt verification) to any MCP client
 - [native-code/](native-code/README.md) — Native Code via `omp` (`models.yml`, recommended), Claude Code/OpenCode CLI, or custom engine (`engines.json`)
 - [claude-code/](claude-code/README.md) — Claude Code (`settings.json`)
 - [codex/](codex/README.md) — Codex CLI via a local LiteLLM Responses→Chat bridge

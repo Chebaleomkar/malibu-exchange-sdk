@@ -1,0 +1,10 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "malibu-exchange": {
+      "type": "local",
+      "command": ["node", "/absolute/path/to/mcp/malibu-exchange-mcp/bin/malibu-exchange-mcp.mjs"],
+      "enabled": true
+    }
+  }
+}

@@ -29,11 +29,19 @@ npm run build     # compiles the server + packages/ts verifier into dist/
 npm test          # mock HTTP server + golden vector tests (no network)
 ```
 
-The server entry point is `bin/malibu-exchange-mcp.mjs`; run it with `node` after building. Set `MALIBU_EXCHANGE_BASE_URL` to point at another deployment (defaults to `https://exchange.malibu.tech`).
+The server entry point is `bin/malibu-exchange-mcp.mjs`; run it with `node` after building.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `MALIBU_EXCHANGE_BASE_URL` | `https://exchange.malibu.tech` | Point at another deployment |
+| `MALIBU_EXCHANGE_TIMEOUT_MS` | `15000` | Per-request timeout covering connect, headers and body download; a timed-out call returns a tool error |
+| `MALIBU_EXCHANGE_MAX_RESPONSE_BYTES` | `4194304` (4 MiB) | Upstream bodies larger than this are rejected while streaming (and up front when `Content-Length` is larger) |
+
+Invalid or non-positive values fall back to the defaults.
 
 ## Setup
 
-Replace `/absolute/path/to` with the absolute path to this checkout.
+Ready-to-copy config files for every client below live in [`presets/mcp/`](../../presets/mcp/README.md). Replace `/absolute/path/to` with the absolute path to this checkout.
 
 ### Claude Code
 
@@ -98,9 +106,30 @@ Add to `~/.cursor/mcp.json` or `<project>/.cursor/mcp.json`:
 }
 ```
 
-### Other MCP clients
+### Claude Desktop
 
-Claude Desktop, OpenCode, Cline and others accept the same `mcpServers` shape (Claude Desktop: `claude_desktop_config.json`). Use the same `command` and `args`.
+Merge into `claude_desktop_config.json` (Settings → Developer → Edit Config) and restart: [`presets/mcp/claude-desktop.json`](../../presets/mcp/claude-desktop.json) (same `mcpServers` shape as above).
+
+### OpenCode
+
+OpenCode uses an `mcp` block with a command array ([`presets/mcp/opencode.json`](../../presets/mcp/opencode.json)):
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "malibu-exchange": {
+      "type": "local",
+      "command": ["node", "/absolute/path/to/mcp/malibu-exchange-mcp/bin/malibu-exchange-mcp.mjs"],
+      "enabled": true
+    }
+  }
+}
+```
+
+### Codex CLI, Cline and other MCP clients
+
+Codex CLI: append [`presets/mcp/codex.config.toml`](../../presets/mcp/codex.config.toml) to `~/.codex/config.toml`. Cline and most other clients accept the `mcpServers` shape ([`presets/mcp/cline.mcp.json`](../../presets/mcp/cline.mcp.json)). Use the same `command` and `args`.
 
 ## Example prompts
 
@@ -116,9 +145,10 @@ Claude Desktop, OpenCode, Cline and others accept the same `mcpServers` shape (C
 
 ## Development notes
 
-- `src/http.ts` — minimal unauthenticated GET JSON helper (no auth headers).
+- `src/http.ts` — minimal unauthenticated GET JSON helper (no auth headers) with a request timeout and a streaming response-size cap.
 - `src/tools.ts` — the five tool implementations and JSON Schemas.
 - `src/server.ts` — MCP JSON-RPC 2.0 dispatcher (`initialize`, `ping`, `tools/list`, `tools/call`).
 - `src/main.ts` — stdio transport (newline-delimited JSON-RPC on stdin/stdout).
+- `test/http-limits.test.mjs` — timeout (no response, stalled body, abort-ignoring fetch) and oversized-response (Content-Length, chunked, non-streaming) tests.
 - `test/server.test.mjs` — unit tests against a local mock HTTP server, golden receipt vectors (`vectors/receipt-v1.json`), negative tamper/revocation/JCS cases, and a spawned stdio integration test.
 - `tsconfig.json` includes `packages/ts/src` so `npm run build` bundles the shared Ed25519 verifier into `dist/packages/ts/src`; no runtime dependency on npm is needed.

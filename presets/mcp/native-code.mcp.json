@@ -1,0 +1,12 @@
+{
+  "name": "malibu-exchange",
+  "server": {
+    "name": "malibu-exchange",
+    "description": "Malibu Exchange live markets, offers, standing demand, verification receipts, and offline receipt verification",
+    "transport": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["/absolute/path/to/mcp/malibu-exchange-mcp/bin/malibu-exchange-mcp.mjs"]
+    }
+  }
+}
