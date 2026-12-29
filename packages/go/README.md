@@ -44,6 +44,13 @@ func main() {
 }
 ```
 
+A runnable version lives in [`examples/verify`](examples/verify/main.go): it fetches the public key ring (no API key) or reads `-keys keys.json`, then verifies a bundle offline:
+
+```bash
+go run ./examples/verify -bundle receipt-bundle.json
+go run ./examples/verify -bundle receipt-bundle.json -keys keys.json   # no network at all
+```
+
 Typed helpers:
 
 - `VerifyDetachedEnvelope(ring, envelope, expectedSchema, refTimeMS) (*VerifiedEnvelope, error)`
@@ -120,7 +127,7 @@ Methods:
 | `ChatCompletion(ctx, req, opts)` | `POST /v1/chat/completions` |
 | `Messages(ctx, req, opts)` | `POST /v1/messages` (sends `anthropic-version`, default `2023-06-01`) |
 
-`RequestOptions` maps to request headers: `PinOffer` → `X-CE-Pin-Offer`, `FreeOnly` → `X-CE-Free-Only` (`"true"`/`"false"`; `nil` omits it), `Tag` → `X-CE-Tag`, `IdempotencyKey` → `Idempotency-Key`, `AnthropicVersion`/`AnthropicBeta` → `anthropic-version`/`anthropic-beta`. Request structs expose `Extra map[string]any` for additional documented fields (tools, tool_choice, temperature, response_format, …). `APIKey` is sent as `Authorization: Bearer` only when non-empty; non-2xx responses return `*APIError` with `StatusCode`, `APICode`, `Message` and raw `Body`.
+`RequestOptions` maps to request headers: `PinOffer` → `X-CE-Pin-Offer`, `FreeOnly` → `X-CE-Free-Only` (`"true"`/`"false"`; `nil` omits it), `Tag` → `X-CE-Tag`, `IdempotencyKey` → `Idempotency-Key`, `AnthropicVersion`/`AnthropicBeta` → `anthropic-version`/`anthropic-beta`. Request structs expose `Extra map[string]any` for additional documented fields (tools, tool_choice, temperature, response_format, …). `APIKey` is sent as `Authorization: Bearer` only when non-empty; non-2xx responses return `*APIError` with `StatusCode`, `APICode`, `Message` and raw `Body`. Response bodies are read through `io.LimitReader`: anything over `Client.MaxResponseBytes` (default `DefaultMaxResponseBytes`, 8 MiB) fails with `*ResponseTooLargeError` instead of being buffered.
 
 ## Tests
 

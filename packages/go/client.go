@@ -18,7 +18,21 @@ const (
 	// DefaultAnthropicVersion is the default anthropic-version header sent to
 	// POST /v1/messages.
 	DefaultAnthropicVersion = "2023-06-01"
+	// DefaultMaxResponseBytes caps how much of a response body the client
+	// reads (8 MiB). Larger bodies fail with *ResponseTooLargeError.
+	DefaultMaxResponseBytes int64 = 8 << 20
 )
+
+// ResponseTooLargeError is returned when a response body exceeds the
+// client's MaxResponseBytes cap.
+type ResponseTooLargeError struct {
+	Path  string
+	Limit int64
+}
+
+func (e *ResponseTooLargeError) Error() string {
+	return fmt.Sprintf("%s response body exceeds the %d-byte limit", e.Path, e.Limit)
+}
 
 // APIError is a non-2xx HTTP response from the exchange API.
 type APIError struct {
@@ -301,6 +315,9 @@ type Client struct {
 	HTTPClient *http.Client
 	// AnthropicVersion overrides the default anthropic-version header.
 	AnthropicVersion string
+	// MaxResponseBytes caps the response body size read per request
+	// (0 means DefaultMaxResponseBytes).
+	MaxResponseBytes int64
 }
 
 // NewClient creates a client with the production base URL.
@@ -319,6 +336,26 @@ func (c *Client) baseURL() string {
 		base = DefaultBaseURL
 	}
 	return base
+}
+
+func (c *Client) maxResponseBytes() int64 {
+	if c.MaxResponseBytes > 0 {
+		return c.MaxResponseBytes
+	}
+	return DefaultMaxResponseBytes
+}
+
+// readLimited reads at most limit bytes from r and returns
+// *ResponseTooLargeError if the body is longer.
+func readLimited(r io.Reader, limit int64, path string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, &ResponseTooLargeError{Path: path, Limit: limit}
+	}
+	return data, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body []byte, opts *RequestOptions, anthropic bool, out any) error {
@@ -376,7 +413,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body []byte, o
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	data, err := readLimited(resp.Body, c.maxResponseBytes(), path)
 	if err != nil {
 		return err
 	}
