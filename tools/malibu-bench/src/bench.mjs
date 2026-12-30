@@ -150,6 +150,8 @@ async function runOnce({ ctx, offer, runNumber, prompt, keysDocument, fetchImpl,
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let ttftMs = null;
+  let lastTokenMs = null;
+  let contentChunks = 0;
   let totalMs = null;
   let promptTokens = null;
   let completionTokens = null;
@@ -201,20 +203,22 @@ async function runOnce({ ctx, offer, runNumber, prompt, keysDocument, fetchImpl,
       if (chunk === null || typeof chunk !== "object") return false;
       const choice = Array.isArray(chunk.choices) ? chunk.choices[0] : undefined;
       if (choice && typeof choice === "object") {
-        if (ttftMs === null) {
-          const delta = choice.delta;
-          if (delta && typeof delta === "object") {
-            const hasContent =
-              (typeof delta.content === "string" && delta.content.length > 0) ||
-              (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) ||
-              (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0);
-            if (hasContent) {
-              ttftMs = now() - started;
-            }
+        const delta = choice.delta;
+        if (delta && typeof delta === "object") {
+          const hasContent =
+            (typeof delta.content === "string" && delta.content.length > 0) ||
+            (typeof delta.reasoning_content === "string" && delta.reasoning_content.length > 0) ||
+            (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0);
+          if (hasContent) {
+            contentChunks += 1;
+            lastTokenMs = now() - started;
+            ttftMs ??= lastTokenMs;
           }
         }
         if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
           finishReason = choice.finish_reason;
+          // Usage usually counts the end-of-sequence token, which arrives as the finish chunk.
+          lastTokenMs = now() - started;
         }
       }
       if (chunk.usage && typeof chunk.usage === "object") {
@@ -359,14 +363,10 @@ async function runOnce({ ctx, offer, runNumber, prompt, keysDocument, fetchImpl,
   if (totalMs === null) {
     totalMs = now() - started;
   }
+  // The first token ends TTFT, so only the tokens after it belong to the decode interval.
   let decodeTps = null;
-  if (
-    completionTokens !== null &&
-    completionTokens > 0 &&
-    ttftMs !== null &&
-    totalMs > ttftMs
-  ) {
-    decodeTps = completionTokens / ((totalMs - ttftMs) / 1000);
+  if (completionTokens !== null && completionTokens > 1 && contentChunks > 1 && lastTokenMs > ttftMs) {
+    decodeTps = (completionTokens - 1) / ((lastTokenMs - ttftMs) / 1000);
   }
   return {
     run: runNumber,
