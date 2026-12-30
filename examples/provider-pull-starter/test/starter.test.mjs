@@ -849,7 +849,7 @@ function readBids(manifestPath) {
   return parseManifest(JSON.parse(fs.readFileSync(manifestPath, "utf8")));
 }
 
-test("stopping mid-iteration drains the manifest without waiting for the exchange", { timeout: 15000 }, async (t) => {
+test("stopping mid-iteration drains the manifest without waiting for the exchange", { timeout: 5000 }, async (t) => {
   const mock = await startMockExchange();
   t.after(() => mock.close());
   const dir = tempDir();
