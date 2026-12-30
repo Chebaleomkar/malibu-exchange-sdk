@@ -196,7 +196,9 @@ export async function startMockExchange(options = {}) {
         const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
         write({ id: "c1", choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
         await wait(chunkDelayMs);
-        write({ id: "c1", choices: [{ index: 0, delta: { content: "ready" }, finish_reason: null }] });
+        write({ id: "c1", choices: [{ index: 0, delta: { content: "rea" }, finish_reason: null }] });
+        await wait(chunkDelayMs);
+        write({ id: "c1", choices: [{ index: 0, delta: { content: "dy" }, finish_reason: null }] });
         await wait(chunkDelayMs);
         write({ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] });
         write({
