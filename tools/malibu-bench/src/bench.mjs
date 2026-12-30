@@ -359,14 +359,15 @@ async function runOnce({ ctx, offer, runNumber, prompt, keysDocument, fetchImpl,
   if (totalMs === null) {
     totalMs = now() - started;
   }
+  // The first token ends TTFT, so only the tokens after it belong to the decode interval.
   let decodeTps = null;
   if (
     completionTokens !== null &&
-    completionTokens > 0 &&
+    completionTokens > 1 &&
     ttftMs !== null &&
     totalMs > ttftMs
   ) {
-    decodeTps = completionTokens / ((totalMs - ttftMs) / 1000);
+    decodeTps = (completionTokens - 1) / ((totalMs - ttftMs) / 1000);
   }
   return {
     run: runNumber,
