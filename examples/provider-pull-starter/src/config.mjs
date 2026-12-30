@@ -199,7 +199,7 @@ export function validateConfig(config) {
   }
 
   const exchange = requireObject(config, "exchange", "");
-  rejectUnknownKeys(exchange, new Set(["base_url"]), "exchange");
+  rejectUnknownKeys(exchange, new Set(["base_url", "refresh_token_env"]), "exchange");
   const baseUrl = requireString(exchange, "base_url", "exchange");
   let parsedUrl;
   try {
@@ -209,6 +209,9 @@ export function validateConfig(config) {
   }
   if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
     fail("exchange.base_url", "must use http or https");
+  }
+  if (exchange.refresh_token_env !== undefined) {
+    requireString(exchange, "refresh_token_env", "exchange");
   }
 
   const server = requireObject(config, "server", "");
@@ -241,12 +244,15 @@ export function validateConfig(config) {
   const loop = requireObject(config, "pricing_loop", "");
   rejectUnknownKeys(
     loop,
-    new Set(["poll_interval_ms", "undercut_bps", "valid_for_ms"]),
+    new Set(["poll_interval_ms", "undercut_bps", "valid_for_ms", "drain_wait_ms"]),
     "pricing_loop",
   );
   requireUint(loop, "poll_interval_ms", "pricing_loop", { min: 100 });
   requireUint(loop, "undercut_bps", "pricing_loop", { max: 10000 });
   requireUint(loop, "valid_for_ms", "pricing_loop", { min: 5000, max: 3600000 });
+  if (loop.drain_wait_ms !== undefined) {
+    requireUint(loop, "drain_wait_ms", "pricing_loop", { max: 3600000 });
+  }
 
   if (!Array.isArray(config.offers) || config.offers.length === 0) {
     fail("offers", "must be a non-empty array");

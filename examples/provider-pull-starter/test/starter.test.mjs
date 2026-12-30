@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -15,6 +17,7 @@ import {
 } from "../src/bid.mjs";
 import { main } from "../src/cli.mjs";
 import { validateConfig } from "../src/config.mjs";
+import { drain } from "../src/drain.mjs";
 import {
   canonicalizeJCS,
   decodeStrictBase64Url,
@@ -27,7 +30,13 @@ import {
   writeSigningKeyFile,
 } from "../src/keys.mjs";
 import { startManifestServer } from "../src/manifest-server.mjs";
-import { computeQuote, createPricingState, priceOnce, undercutPrice } from "../src/pricing.mjs";
+import {
+  computeQuote,
+  createPricingState,
+  priceOnce,
+  runPricingLoop,
+  undercutPrice,
+} from "../src/pricing.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
@@ -121,6 +130,9 @@ function makeConfig(baseUrl, keyPath, manifestPath, overrides = {}) {
 
 async function startMockExchange() {
   const state = {
+    hang: false,
+    onHang: () => {},
+    onRefresh: () => 200,
     demand: {
       active: true,
       headline: "test demand",
@@ -162,6 +174,15 @@ async function startMockExchange() {
     const url = new URL(req.url, "http://127.0.0.1");
     requests.push({ path: url.pathname, search: url.search });
     res.setHeader("Content-Type", "application/json");
+    if (url.pathname === "/v1/control/providers/pull/refresh") {
+      res.statusCode = state.onRefresh(req);
+      res.end(JSON.stringify({ refreshed: res.statusCode === 200, offer_count: 0 }));
+      return;
+    }
+    if (state.hang) {
+      state.onHang();
+      return;
+    }
     if (url.pathname === "/v1/exchange/standing-demand") {
       res.end(JSON.stringify(state.demand));
       return;
@@ -820,6 +841,175 @@ test("priceOnce enforces zero pricing across all rate and fee fields for promo o
     fixed_fee_nanos: 0,
     upstream_fee_bps_included: 0,
   });
+});
+
+const REFRESH_TOKEN = "test-refresh-token";
+
+function readBids(manifestPath) {
+  return parseManifest(JSON.parse(fs.readFileSync(manifestPath, "utf8")));
+}
+
+test("stopping mid-iteration drains the manifest without waiting for the exchange", { timeout: 15000 }, async (t) => {
+  const mock = await startMockExchange();
+  t.after(() => mock.close());
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { keyPath } = writeTestKey(dir);
+  const manifestPath = path.join(dir, "offers.json");
+  const config = makeConfig(mock.baseUrl, keyPath, manifestPath, {
+    pricing_loop: { poll_interval_ms: 100, undercut_bps: 250, valid_for_ms: 300000, drain_wait_ms: 0 },
+  });
+  const stop = new AbortController();
+  const hung = new Promise((resolve) => {
+    mock.state.onHang = resolve;
+  });
+  const errors = [];
+  const loop = runPricingLoop(
+    { config, signingKeyPath: keyPath, manifestPath },
+    {
+      signal: stop.signal,
+      onIteration: () => {
+        mock.state.hang = true;
+      },
+      onError: (error) => errors.push(error),
+    },
+  );
+  await hung;
+  assert.equal(readBids(manifestPath).length, 1);
+
+  stop.abort();
+  await loop;
+  await drain({ config, manifestPath, log: () => {} });
+  assert.deepEqual(readBids(manifestPath), []);
+  assert.deepEqual(errors, [], "a requested stop is not a pricing failure");
+});
+
+test("drain waits drain_wait_ms before returning", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const manifestPath = path.join(dir, "offers.json");
+  const config = makeConfig("http://127.0.0.1:1", "key.pem", manifestPath, {
+    pricing_loop: { poll_interval_ms: 100, undercut_bps: 250, valid_for_ms: 300000, drain_wait_ms: 200 },
+  });
+  const startedAt = performance.now();
+  await drain({ config, manifestPath, log: () => {} });
+  const elapsed = performance.now() - startedAt;
+  assert.ok(elapsed >= 190, `returned after ${elapsed} ms`);
+});
+
+test("price refuses to start on an unset or malformed refresh token without printing it", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const config = makeConfig("http://127.0.0.1:1", "key.pem", "offers.json", {
+    exchange: { base_url: "http://127.0.0.1:1", refresh_token_env: "MALIBU_TEST_BAD_TOKEN" },
+  });
+  const configPath = path.join(dir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  t.after(() => delete process.env.MALIBU_TEST_BAD_TOKEN);
+  for (const value of [undefined, "secret-a\nsecret-b"]) {
+    if (value !== undefined) process.env.MALIBU_TEST_BAD_TOKEN = value;
+    const result = await main(["price", "--config", configPath]);
+    assert.equal(result.exitCode, 1);
+    assert.match(result.stderr, /MALIBU_TEST_BAD_TOKEN/);
+    assert.ok(!result.stderr.includes("secret-"));
+  }
+});
+
+// Windows terminates the child without delivering SIGTERM to its handler.
+const signalTest = { skip: process.platform === "win32", timeout: 15000 };
+
+async function startPriceProcess(t, drainWaitMs) {
+  const mock = await startMockExchange();
+  t.after(() => mock.close());
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { keyPath } = writeTestKey(dir);
+  const manifestPath = path.join(dir, "offers.json");
+  const config = makeConfig(mock.baseUrl, keyPath, manifestPath, {
+    exchange: { base_url: mock.baseUrl, refresh_token_env: "MALIBU_TEST_REFRESH_TOKEN" },
+    pricing_loop: {
+      poll_interval_ms: 60000,
+      undercut_bps: 250,
+      valid_for_ms: 300000,
+      drain_wait_ms: drainWaitMs,
+    },
+  });
+  const configPath = path.join(dir, "config.json");
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  const child = spawn(
+    process.execPath,
+    [path.resolve(here, "../bin/provider-pull-starter.mjs"), "price", "--config", configPath],
+    { env: { ...process.env, MALIBU_TEST_REFRESH_TOKEN: REFRESH_TOKEN } },
+  );
+  t.after(() => child.kill("SIGKILL"));
+  const proc = { mock, manifestPath, child, output: "", exited: once(child, "close") };
+  const waiters = [];
+  const onData = (chunk) => {
+    proc.output += chunk;
+    for (const check of waiters) check();
+  };
+  child.stdout.on("data", onData);
+  child.stderr.on("data", onData);
+  proc.outputMatches = (pattern) =>
+    new Promise((resolve) => {
+      const check = () => pattern.test(proc.output) && resolve();
+      waiters.push(check);
+      check();
+    });
+  await proc.outputMatches(/Wrote /);
+  assert.equal(readBids(manifestPath).length, 1);
+  return proc;
+}
+
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  test(`${signal} publishes an empty manifest, then refreshes, then exits 0`, signalTest, async (t) => {
+    const proc = await startPriceProcess(t, 50);
+    const refreshes = [];
+    proc.mock.state.onRefresh = (req) => {
+      refreshes.push({
+        method: req.method,
+        authorization: req.headers.authorization,
+        bids: readBids(proc.manifestPath),
+      });
+      return 200;
+    };
+    proc.child.kill(signal);
+    assert.deepEqual(await proc.exited, [0, null]);
+    assert.deepEqual(readBids(proc.manifestPath), []);
+    assert.deepEqual(refreshes, [
+      { method: "POST", authorization: `Bearer ${REFRESH_TOKEN}`, bids: [] },
+    ]);
+    assert.ok(!proc.output.includes(REFRESH_TOKEN));
+  });
+}
+
+test("a rejected refresh does not block the drain", signalTest, async (t) => {
+  const proc = await startPriceProcess(t, 50);
+  proc.mock.state.onRefresh = () => 429;
+  proc.child.kill("SIGTERM");
+  assert.deepEqual(await proc.exited, [0, null]);
+  assert.deepEqual(readBids(proc.manifestPath), []);
+  assert.match(proc.output, /refresh failed \(HTTP 429\)/);
+  assert.ok(!proc.output.includes(REFRESH_TOKEN));
+});
+
+test("a closed stdout does not cut the drain short", signalTest, async (t) => {
+  const proc = await startPriceProcess(t, 300);
+  proc.child.stdout.destroy();
+  const signalledAt = performance.now();
+  proc.child.kill("SIGTERM");
+  assert.deepEqual(await proc.exited, [0, null]);
+  assert.ok(performance.now() - signalledAt >= 290);
+  assert.deepEqual(readBids(proc.manifestPath), []);
+});
+
+test("a second signal skips the drain wait", signalTest, async (t) => {
+  const proc = await startPriceProcess(t, 60000);
+  proc.child.kill("SIGTERM");
+  await proc.outputMatches(/Drained /);
+  proc.child.kill("SIGTERM");
+  assert.deepEqual(await proc.exited, [1, null]);
+  assert.deepEqual(readBids(proc.manifestPath), []);
 });
 
 test("verify-vectors CLI verifies the golden vectors", async () => {

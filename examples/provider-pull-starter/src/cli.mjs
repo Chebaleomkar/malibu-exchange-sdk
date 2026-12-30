@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 
 import { parseManifest, verifySignedBid } from "./bid.mjs";
 import { loadConfig } from "./config.mjs";
+import { drain } from "./drain.mjs";
 import { generateSigningKey, writeSigningKeyFile } from "./keys.mjs";
 import { startManifestServer } from "./manifest-server.mjs";
 import { runPricingLoop } from "./pricing.mjs";
@@ -28,6 +29,8 @@ Commands:
       Run the auto-pricing loop: poll standing-demand and live offers, compute
       floor-safe quotes, sign ce-bid/v1 bids and atomically update the manifest.
       --once runs a single iteration and prints a JSON summary.
+      SIGTERM or SIGINT withdraws all offers and waits drain_wait_ms before exit;
+      a second signal exits 1 immediately.
 
   verify-bid --manifest <offers.json> --pubkey <b64> [--kid <kid>] [--ref-time-ms <ms>]
       Verify every signed ce-bid/v1 bid in a strict {"seq_epoch", "bids"} manifest
@@ -176,18 +179,47 @@ async function runPrice(args) {
     const result = await runPricingLoop(input, { once: true });
     return { exitCode: 0, stdout: formatSummary(result), stderr: "" };
   }
+  const refreshTokenEnv = config.exchange.refresh_token_env;
+  const refreshToken = refreshTokenEnv && process.env[refreshTokenEnv]?.trim();
+  // fetch() quotes a malformed header value in its error, which would log the token.
+  if (refreshTokenEnv && !/^[\x21-\x7e]+$/.test(refreshToken ?? "")) {
+    throw new Error(
+      `environment variable ${refreshTokenEnv} (exchange.refresh_token_env) must hold a single-line token`,
+    );
+  }
+  const stop = new AbortController();
+  const onSignal = () => {
+    if (stop.signal.aborted) process.exit(1);
+    // Ctrl+C also kills a downstream `| tee`; the resulting EPIPE must not cut the drain short.
+    process.stdout.on("error", () => {});
+    process.stderr.on("error", () => {});
+    stop.abort();
+  };
+  process.on("SIGTERM", onSignal);
+  process.on("SIGINT", onSignal);
   const started = `Starting auto-pricing loop (every ${config.pricing_loop.poll_interval_ms} ms); writing ${config.provider.manifest_path}\n`;
   runPricingLoop(input, {
     once: false,
+    signal: stop.signal,
     onIteration: (result) => {
       process.stdout.write(formatSummary(result));
     },
     onError: (error) => {
       process.stderr.write(`pricing iteration failed: ${error instanceof Error ? error.message : String(error)}\n`);
     },
-  }).catch((error) => {
-    process.stderr.write(`pricing loop stopped: ${error instanceof Error ? error.message : String(error)}\n`);
-  });
+  })
+    .then(() =>
+      drain({
+        config,
+        manifestPath: input.manifestPath,
+        refreshToken,
+        log: (line) => process.stdout.write(`${line}\n`),
+      }),
+    )
+    .catch((error) => {
+      process.stderr.write(`pricing loop stopped: ${error instanceof Error ? error.message : String(error)}\n`);
+      process.exitCode = 1;
+    });
   return { exitCode: 0, stdout: started, stderr: "" };
 }
 
