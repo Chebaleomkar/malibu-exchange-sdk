@@ -43,3 +43,24 @@ jobs:
           done; done; done
           for p in "${pids[@]}"; do wait $p; done
           sort results.jsonl
+  mutations:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/provider-pull-starter
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          must_fail() {
+            git diff --quiet && { echo "MUTATION NOT APPLIED: $1"; exit 1; }
+            if node --test test/*.test.mjs > out.txt; then echo "SURVIVED: $1"; exit 1; fi
+            echo "KILLED: $1"; grep -E '^not ok' out.txt; git checkout -q src
+          }
+          sed -i 's/delay(waitMs)/delay(0)/' src/drain.mjs; must_fail "no drain wait"
+          sed -i 's/^  writeManifest(.*$//' src/drain.mjs; must_fail "no empty manifest"
+          sed -i '/process.stdout.on("error"/d' src/cli.mjs; must_fail "no EPIPE guard"
+          sed -i 's/delay(ms, undefined, { signal })/delay(ms)/' src/pricing.mjs; must_fail "sleep not cancellable"
+          sed -i 's/if (stop.signal.aborted) process.exit(1);//' src/cli.mjs; must_fail "second signal ignored"
