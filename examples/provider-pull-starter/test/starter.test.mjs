@@ -777,6 +777,34 @@ test("generate-key and verify-bid CLI flow", async (t) => {
   );
 });
 
+test("verify-bid accepts a public key that starts with a dash", async (t) => {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let generated;
+  do {
+    generated = generateSigningKey();
+  } while (!generated.publicKeyB64.startsWith("-"));
+  const keyPath = path.join(dir, "key.pem");
+  writeSigningKeyFile(keyPath, generated.privateKeyPem);
+  const signed = signBid(loadSigningKey(keyPath), "myorg-pull-1", makeUnsignedBid());
+  const manifestPath = path.join(dir, "offers.json");
+  fs.writeFileSync(manifestPath, JSON.stringify({ seq_epoch: 1, bids: [signed] }));
+
+  const verified = await main([
+    "verify-bid",
+    "--manifest",
+    manifestPath,
+    "--pubkey",
+    generated.publicKeyB64,
+    "--ref-time-ms",
+    "1700000000001",
+  ]);
+  assert.equal(verified.exitCode, 0, verified.stderr);
+
+  const missingValue = await main(["verify-bid", "--pubkey", "--manifest", manifestPath]);
+  assert.equal(missingValue.exitCode, 2);
+});
+
 test("priceOnce enforces zero pricing across all rate and fee fields for promo offers", async (t) => {
   const mock = await startMockExchange();
   t.after(() => mock.close());

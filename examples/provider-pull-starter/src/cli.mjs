@@ -224,6 +224,11 @@ async function runPrice(args) {
 }
 
 function runVerifyBid(args) {
+  // 1 in 64 base64url keys starts with "-", which parseArgs only accepts as --pubkey=<key>.
+  const keyIndex = args.indexOf("--pubkey") + 1;
+  if (keyIndex > 0 && /^-[A-Za-z0-9_-]{42}$/.test(args[keyIndex] ?? "")) {
+    args = args.toSpliced(keyIndex - 1, 2, `--pubkey=${args[keyIndex]}`);
+  }
   const values = parseCommandArgs(args, {
     manifest: { type: "string" },
     pubkey: { type: "string" },
