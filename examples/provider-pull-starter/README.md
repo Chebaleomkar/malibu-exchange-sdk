@@ -9,7 +9,7 @@ It contains:
 - an **offline bid verifier** (`verify-bid`, `verify-vectors`) implementing strict base64url, canonical JCS, Ed25519 and the `BidV1` / `OffersManifest` shapes from `spec/openapi.yaml` and [`spec/pull-manifest.md`](../../spec/pull-manifest.md);
 - this README, a placeholder-only config template (`config.example.json`), and fully offline tests.
 
-Node.js 20+ standard library only — zero dependencies.
+Node.js 20.3+ standard library only — zero dependencies.
 
 ## Files
 
@@ -114,7 +114,7 @@ See [`spec/pull-manifest.md`](../../spec/pull-manifest.md) for the full `provide
 
 ## Auto-pricing loop
 
-Each iteration (`poll_interval_ms`, default 30s):
+Each iteration (`poll_interval_ms`, default 30s) runs the steps below. An exchange request that takes longer than 10 s fails the iteration: the current manifest stays in place and the next iteration tries again.
 
 1. `GET /v1/exchange/standing-demand` (public). Active targets for each configured `model_id` give a demand ceiling: the highest `max_blended_micro_usd_per_mtok` among active targets for that model (`active: false` disables ceilings).
 2. `GET /v1/exchange/offers?model=<model_id>` (public). Offers belonging to your own provider (`provider_slug == provider.slug` or any configured `offer_id`) are ignored; the remaining offers are competitors.
