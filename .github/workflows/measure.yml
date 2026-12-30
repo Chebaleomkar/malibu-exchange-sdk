@@ -1,0 +1,45 @@
+name: measure-drain
+on:
+  push:
+    branches: [measure/drain]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      matrix:
+        node: ["20", "22"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: node --test test/*.test.mjs
+        working-directory: examples/provider-pull-starter
+      - name: Repeat 20 times to catch flakes
+        run: for i in $(seq 20); do node --test test/*.test.mjs > out.txt || { cat out.txt; exit 1; }; done; tail -8 out.txt
+        working-directory: examples/provider-pull-starter
+  measure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: after
+      - uses: actions/checkout@v4
+        with:
+          repository: MalibuAI/malibu-exchange-sdk
+          ref: fe35e315d6ede9312fb76a87b1191c558134f354
+          path: before
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          set -e
+          pids=()
+          for run in 1 2 3; do for s in idle midrequest; do for l in before after; do
+            node after/measure/drain.mjs $l/examples/provider-pull-starter $l $s $run >> results.jsonl & pids+=($!)
+          done; done; done
+          for p in "${pids[@]}"; do wait $p; done
+          sort results.jsonl
