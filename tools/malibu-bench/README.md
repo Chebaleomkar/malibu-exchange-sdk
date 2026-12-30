@@ -64,7 +64,7 @@ For each run, the CLI:
 2. Streams SSE chunks:
    - **TTFT** = time from request start to the first delta with `content`, `reasoning_content`, or `tool_calls`.
    - **Total** = time from request start to the end of the stream (`[DONE]` or EOF).
-   - **Decode tok/s** = output tokens / `(total - TTFT)` seconds.
+   - **Decode tok/s** = `(output tokens - 1) / (last token - first token)` seconds, where the last token is the last content or finish chunk. A run whose answer arrives in a single chunk has no decode rate and is left out of the average. Short answers give noisy rates, so use a longer `--prompt` to compare speed. Reasoning tokens that a provider counts but does not stream inflate the rate.
 3. Reads `X-CE-Job-Id` from the response headers, fetches `GET /v1/exchange/receipts/{job_id}`, and verifies the receipt bundle offline (`spec/receipt-verification.md`: strict base64url, canonical JCS, Ed25519 signatures, key windows, `core_sha256` binding, split/display arithmetic, role isolation). The verified receipt's `core.job_id` must match the job id.
 4. Uses the verified receipt for output tokens (`visible_output_tokens + reasoning_output_tokens`), prompt tokens, and cost (`buyer_debit_nanos`). If a receipt is missing or invalid the run still reports stream timings and falls back to stream `usage`, marks the receipt `missing`/`invalid`, and the CLI exits with code `1`.
 
