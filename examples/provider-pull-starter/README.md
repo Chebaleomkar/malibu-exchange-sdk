@@ -20,6 +20,7 @@ src/keys.mjs                 Ed25519 key generation / loading
 src/jcs.mjs                  Strict base64url + canonical JCS serialization
 src/bid.mjs                  ce-bid/v1 validation, signing, offline verification
 src/pricing.mjs              Floor-safe quote math + auto-pricing loop + atomic manifest writer
+src/drain.mjs                Withdraw all offers on shutdown (empty manifest + optional refresh)
 src/manifest-server.mjs      Minimal HTTPS/HTTP manifest server (/offers.json, /healthz)
 src/cli.mjs                  generate-key, serve, price, verify-bid, verify-vectors
 test/starter.test.mjs        Offline tests (vectors, JCS, signing, pricing, server, CLI)
@@ -135,7 +136,16 @@ Each iteration (`poll_interval_ms`, default 30s):
 6. The quote is signed as a `ce-bid/v1` with `publisher_mode: "pull"`, a per-process random `session_nonce`, `seq_epoch` from config, a per-offer `revision` taken from the clock in microseconds (so it keeps increasing across restarts; the exchange rejects a lower revision for the same `seq_epoch`; keep the host clock NTP-synced and no more than 60 s ahead), `issued_at_ms = now`, `valid_for_ms` from config (5s–3600s) and the configured offer metadata.
 7. Every signed bid is self-verified, then `{ "seq_epoch": <provider.seq_epoch>, "bids": [...] }` is written atomically (temp file + rename) to `provider.manifest_path`.
 
-The loop does not need API keys: standing-demand, offers, keys and vectors are public.
+The loop does not need API keys: standing-demand, offers, keys and vectors are public. Only the optional shutdown refresh below uses a provider token.
+
+### Graceful shutdown
+
+On `SIGTERM` or `SIGINT`, `price` stops quoting and atomically publishes `{ "seq_epoch": N, "bids": [] }`. Without this, the last signed bids stay valid for up to `valid_for_ms` after the node is gone. It then waits `drain_wait_ms` and exits `0`. A second signal exits `1` immediately.
+
+- **Keep `serve` and the inference backend running until `price` exits.** The exchange has to fetch the empty manifest, and it can still route requests until it does.
+- The default wait of 40 s covers one scheduled exchange poll (30 s ± 20%). Give the supervisor longer than that: Docker kills a container after 10 s by default, so set `stop_grace_period: 60s` in Compose or use `docker stop -t 60`.
+- To ask for an immediate poll, set `exchange.refresh_token_env` to the **name** of an environment variable that holds your provider token. `price` then calls `POST /v1/control/providers/pull/refresh` once, with a 10 s timeout that can outlast a shorter `drain_wait_ms`. If that call fails, the scheduled poll still picks up the empty manifest.
+- `--once` does not drain. On Windows only Ctrl+C triggers the drain, because Windows does not deliver `SIGTERM`.
 
 ## Configuration reference (`config.example.json`)
 
@@ -150,12 +160,14 @@ The template contains **placeholder values only** — no real keys, no real endp
 | | `manifest_path` | Where the pricing loop writes `offers.json` (relative to `config.json` or absolute). |
 | | `seq_epoch` | Session epoch, `>= 1` (default `1`). Raise it by exactly 1 when you need to reset revisions. |
 | `exchange` | `base_url` | Exchange API root; replace the placeholder with the real exchange URL. |
+| | `refresh_token_env` (optional) | Name of the environment variable holding the provider token for the shutdown refresh. `price` refuses to start if it is named but unset or malformed. |
 | `server` | `host`, `port` | Listen address of `serve`. |
 | | `tls.cert_path`, `tls.key_path` | PEM certificate + key for HTTPS (required unless `allow_insecure_http: true`). |
 | | `allow_insecure_http` | Local testing only; `false` in the template. |
 | `pricing_loop` | `poll_interval_ms` | Delay between pricing iterations. |
 | | `undercut_bps` | How far below the cheapest competitor price to quote (0–10000 bps); floors still apply. |
 | | `valid_for_ms` | Bid validity window (5000–3600000 ms). |
+| | `drain_wait_ms` (optional) | Wait after withdrawing offers on shutdown (0–3600000 ms, default 40000). |
 | `offers[]` | `offer_id`, `model_id`, `served_model`, `metering_profile_id`, `supply_class`, `region`, `precision`, `data_collection`, `firm_cap_enforced` | Offer metadata copied into the signed bid. `publisher_mode` is always `"pull"`. |
 | | `floors` | `min_input`, `min_cache_read`, `min_output` in micro-USD per million tokens — the cost floors. |
 | | `fixed_fee_nanos`, `upstream_fee_bps_included` | Pricing fields copied into the bid. |
@@ -169,7 +181,7 @@ Relative paths in `config.json` resolve relative to the config file directory.
 | Command | Description |
 | --- | --- |
 | `generate-key --out <file> [--kid <kid>] [--force]` | Generate a local Ed25519 signing key, print `kid` + `pubkey_b64`. |
-| `price --config <file> [--once]` | Run one pricing iteration (`--once`, prints a summary) or the loop forever. |
+| `price --config <file> [--once]` | Run one pricing iteration (`--once`, prints a summary) or the loop until `SIGTERM`/`SIGINT`. |
 | `serve --config <file>` | Start the manifest server (`/offers.json`, `/healthz`). |
 | `verify-bid --manifest <file> --pubkey <b64> [--kid <kid>] [--ref-time-ms <ms>]` | Verify all signed bids in a manifest offline. |
 | `verify-vectors [--vectors <path>]` | Verify `vectors/receipt-v1.json` bids (`bid_spot`, `bid_promo`, `bid_hosted`) with the starter verifier. |
@@ -199,6 +211,7 @@ All tests are offline (local mock exchange, zero live API calls):
 - `signBid` round-trip, `BidV1` schema validation, key file overwrite protection;
 - `computeQuote` floor invariants (competitor undercut, demand ceiling cap, impossible ceiling stays at floors, free competitor never drives below floors);
 - `priceOnce` signed manifest output, own-offer exclusion, atomic updates, revision/session-nonce continuity, floor clamping when the market drops below floors;
+- graceful shutdown: empty manifest even when stopped mid-request, refresh ordering, rejected refresh, drain wait, closed stdout, second signal (signal tests are skipped on Windows);
 - `price --once` and `verify-bid` and `verify-vectors` CLI flows and generated-key checks;
 - manifest server `503` before first manifest, `200` with fresh valid signed offers, `/healthz`, `404`/`405`, and TLS-required failures;
 - `config.example.json` placeholder-only checks.

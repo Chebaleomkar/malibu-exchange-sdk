@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { BID_SCHEMA, signBid, verifySignedBid } from "./bid.mjs";
 import { isPlainObject, isSafeUint } from "./jcs.mjs";
@@ -106,10 +107,11 @@ function errorSuffix(text) {
   return "";
 }
 
-async function getJson(fetchImpl, url) {
+async function getJson(fetchImpl, url, signal) {
   const response = await fetchImpl(url, {
     method: "GET",
     headers: { Accept: "application/json" },
+    signal,
   });
   const text = await response.text();
   if (!response.ok) {
@@ -151,12 +153,13 @@ export async function priceOnce(input) {
     state,
     fetchImpl = globalThis.fetch,
     now = () => Date.now(),
+    signal,
   } = input;
   if (typeof fetchImpl !== "function") {
     throw new Error("fetch is not available; Node.js 20+ is required");
   }
   const baseUrl = config.exchange.base_url.replace(/\/+$/, "");
-  const demandDoc = await getJson(fetchImpl, `${baseUrl}/v1/exchange/standing-demand`);
+  const demandDoc = await getJson(fetchImpl, `${baseUrl}/v1/exchange/standing-demand`, signal);
   if (!isPlainObject(demandDoc) || !Array.isArray(demandDoc.targets)) {
     throw new Error("unexpected /v1/exchange/standing-demand response");
   }
@@ -176,6 +179,7 @@ export async function priceOnce(input) {
       const liveOffers = await getJson(
         fetchImpl,
         `${baseUrl}/v1/exchange/offers?model=${encodeURIComponent(offer.model_id)}`,
+        signal,
       );
       if (!Array.isArray(liveOffers)) {
         throw new Error("unexpected /v1/exchange/offers response: expected an array");
@@ -293,8 +297,20 @@ export async function priceOnce(input) {
     });
   }
 
+  writeManifest(manifestPath, config.provider.seq_epoch ?? 1, signedBids);
+
+  return {
+    issued_at_ms: issuedAtMs,
+    manifest_path: manifestPath,
+    offer_count: signedBids.length,
+    offers: summary,
+  };
+}
+
+/** Atomically replace the manifest file (temp file + rename). */
+export function writeManifest(manifestPath, seqEpoch, bids) {
   // Exchange Pull manifest shape: {"seq_epoch": N, "bids": [...]} (unknown fields are rejected).
-  const manifest = { seq_epoch: config.provider.seq_epoch ?? 1, bids: signedBids };
+  const manifest = { seq_epoch: seqEpoch, bids };
   const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
   fs.mkdirSync(path.dirname(path.resolve(manifestPath)), { recursive: true });
   const tempPath = `${manifestPath}.tmp-${process.pid}`;
@@ -309,34 +325,30 @@ export async function priceOnce(input) {
     }
     throw new Error(`cannot write manifest ${manifestPath}: ${error.message}`);
   }
-
-  return {
-    issued_at_ms: issuedAtMs,
-    manifest_path: manifestPath,
-    offer_count: signedBids.length,
-    offers: summary,
-  };
 }
 
 /**
  * Run pricing iterations forever (or `iterations` times). Errors are passed to
- * onError when looping; in `once` mode the error is thrown.
+ * onError when looping; in `once` mode the error is thrown. Aborting
+ * `options.signal` cancels the current request or sleep and ends the loop.
  */
 export async function runPricingLoop(input, options = {}) {
   const once = options.once === true;
+  const signal = options.signal;
   const intervalMs = options.intervalMs ?? input.config.pricing_loop.poll_interval_ms;
   const maxIterations = once ? 1 : options.iterations ?? Number.POSITIVE_INFINITY;
-  const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  const sleep = options.sleep ?? ((ms) => delay(ms, undefined, { signal }).catch(() => {}));
   const state = options.state ?? createPricingState();
   let iteration = 0;
   let last = null;
-  while (iteration < maxIterations) {
+  while (iteration < maxIterations && !signal?.aborted) {
     iteration += 1;
     try {
-      last = await priceOnce({ ...input, state });
+      last = await priceOnce({ ...input, state, signal });
       if (options.onIteration) options.onIteration(last);
     } catch (error) {
       if (once) throw error;
+      if (signal?.aborted) break;
       if (options.onError) options.onError(error);
     }
     if (iteration >= maxIterations) break;
