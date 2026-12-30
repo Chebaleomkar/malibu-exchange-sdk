@@ -68,10 +68,11 @@ function apiErrorSuffix(text) {
   return "";
 }
 
-async function getJson(fetchImpl, url) {
+async function getJson(fetchImpl, url, timeoutMs) {
   const response = await fetchImpl(url, {
     method: "GET",
     headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const text = await response.text();
   if (!response.ok) {
@@ -302,6 +303,7 @@ async function runOnce({ ctx, offer, runNumber, prompt, keysDocument, fetchImpl,
               Accept: "application/json",
               Authorization: `Bearer ${ctx.exchangeKey}`,
             },
+            signal: AbortSignal.timeout(timeoutMs),
           },
         );
         const receiptText = await receiptResponse.text();
@@ -446,6 +448,7 @@ export async function runBenchmark(ctx, options = {}) {
   const offers = await getJson(
     fetchImpl,
     joinUrl(ctx.baseUrl, `/v1/exchange/offers?model=${encodeURIComponent(ctx.model)}`),
+    timeoutMs,
   );
   if (!Array.isArray(offers)) {
     throw new Error("unexpected /v1/exchange/offers response: expected a JSON array");
@@ -454,6 +457,7 @@ export async function runBenchmark(ctx, options = {}) {
   const keysDocument = await getJson(
     fetchImpl,
     joinUrl(ctx.baseUrl, "/v1/exchange/.well-known/keys.json"),
+    timeoutMs,
   );
   if (
     keysDocument === null ||

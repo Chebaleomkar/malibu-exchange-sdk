@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { estimateRunCostNanos, formatUsdNanos, parseUsdToNanos } from "../src/bench.mjs";
 import { DEFAULT_MAX_USD, main, parseCliArgs } from "../src/cli.mjs";
 import { verifyReceiptBundle } from "../src/verify.mjs";
-import { TEST_API_KEY, TEST_MODEL, startMockExchange } from "./mock-server.mjs";
+import { OFFERS, TEST_API_KEY, TEST_MODEL, startMockExchange } from "./mock-server.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
@@ -123,6 +124,40 @@ test("benchmarks all ready offers, pins each request and verifies receipts", asy
     1,
   );
 });
+
+for (const stalled of ["/v1/exchange/offers", "/keys.json", "/v1/exchange/receipts/"]) {
+  test(`--timeout-ms bounds a stalled ${stalled} request`, { timeout: 15000 }, async (t) => {
+    const server = http.createServer((req, res) => {
+      if (req.url.includes(stalled)) return;
+      if (req.url.includes("/v1/exchange/offers")) {
+        res.end(JSON.stringify([OFFERS[1]]));
+      } else if (req.url.includes("/keys.json")) {
+        res.end('{"keys":[]}');
+      } else {
+        res.setHeader("X-CE-Job-Id", "job-1");
+        res.end("data: [DONE]\n\n");
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const result = await main(
+      ["--base-url", `http://127.0.0.1:${server.address().port}`, "--model", "m", "--free-only", "--runs", "1", "--timeout-ms", "200", "--format", "json"],
+      { MALIBU_API_KEY: TEST_API_KEY },
+    );
+    if (stalled.includes("receipts")) {
+      const [run] = JSON.parse(result.stdout).offers[0].runs;
+      assert.equal(run.ok, true);
+      assert.equal(run.receipt, "invalid");
+      assert.match(run.receiptError, /timeout/);
+    } else {
+      assert.equal(result.exitCode, 1);
+      assert.match(result.stderr, /timeout/);
+    }
+  });
+}
 
 test("json report contains metrics, usage and costs", async (t) => {
   const mock = await startMockExchange();
