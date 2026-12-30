@@ -7,6 +7,20 @@ import { BID_SCHEMA, signBid, verifySignedBid } from "./bid.mjs";
 import { isPlainObject, isSafeUint } from "./jcs.mjs";
 import { loadSigningKey, publicKeyB64FromPrivateKey } from "./keys.mjs";
 
+const REQUEST_TIMEOUT_MS = 10000;
+
+/** fetch with a deadline that covers the headers and the body, on top of any caller signal. */
+function fetchWithTimeout(timeoutMs) {
+  return (url, init) => {
+    const deadline = AbortSignal.timeout(timeoutMs);
+    // Older Node 20 and 22 releases can garbage-collect a timeout signal that only
+    // AbortSignal.any() refers to, and then it never fires. A listener keeps it alive.
+    deadline.addEventListener("abort", () => {});
+    const signal = init.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+    return fetch(url, { ...init, signal });
+  };
+}
+
 /** Create the per-process pricing loop state (session nonce + revisions). */
 export function createPricingState() {
   return {
@@ -151,7 +165,8 @@ export async function priceOnce(input) {
     signingKeyPath,
     manifestPath,
     state,
-    fetchImpl = globalThis.fetch,
+    requestTimeoutMs = REQUEST_TIMEOUT_MS,
+    fetchImpl = globalThis.fetch && fetchWithTimeout(requestTimeoutMs),
     now = () => Date.now(),
     signal,
   } = input;
