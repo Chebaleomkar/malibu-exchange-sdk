@@ -27,7 +27,13 @@ import {
   writeSigningKeyFile,
 } from "../src/keys.mjs";
 import { startManifestServer } from "../src/manifest-server.mjs";
-import { computeQuote, createPricingState, priceOnce, undercutPrice } from "../src/pricing.mjs";
+import {
+  computeQuote,
+  createPricingState,
+  priceOnce,
+  runPricingLoop,
+  undercutPrice,
+} from "../src/pricing.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
@@ -515,6 +521,39 @@ test("priceOnce signs floor-safe pull bids and updates revisions atomically", as
   assert.ok(verified3.bid.pricing.cache_read_micro_usd_per_mtok >= config.offers[0].floors.min_cache_read);
   assert.ok(verified3.bid.pricing.output_micro_usd_per_mtok >= config.offers[0].floors.min_output);
 });
+
+for (const stall of ["before the headers", "inside the body"]) {
+  test(`the pricing loop recovers from a request that stalls ${stall}`, { timeout: 15000 }, async (t) => {
+    const dir = tempDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { keyPath } = writeTestKey(dir);
+    const manifestPath = path.join(dir, "offers.json");
+    let requests = 0;
+    const server = http.createServer((req, res) => {
+      requests += 1;
+      if (requests === 1) {
+        if (stall === "inside the body") res.write("{");
+        return;
+      }
+      res.end(req.url.includes("standing-demand") ? '{"active":false,"targets":[]}' : "[]");
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => {
+      server.closeAllConnections();
+      server.close();
+    });
+    const config = makeConfig(`http://127.0.0.1:${server.address().port}`, keyPath, manifestPath);
+    const errors = [];
+    const result = await runPricingLoop(
+      { config, signingKeyPath: keyPath, manifestPath, requestTimeoutMs: 200 },
+      { iterations: 2, intervalMs: 0, onError: (error) => errors.push(error) },
+    );
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].name, "TimeoutError");
+    assert.equal(result.offer_count, 1);
+    assert.equal(parseManifest(JSON.parse(fs.readFileSync(manifestPath, "utf8"))).length, 1);
+  });
+}
 
 test("price --once CLI resolves relative config paths and writes a verifiable manifest", async (t) => {
   const mock = await startMockExchange();
