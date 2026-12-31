@@ -20,6 +20,8 @@ export type MalibuErrorCode =
   | "role_isolation"
   | "invalid_bid"
   | "http"
+  | "timeout"
+  | "aborted"
   | "api";
 
 /** Base class for every error thrown by this package. */
@@ -47,5 +49,21 @@ export class ApiError extends MalibuError {
     this.status = status;
     this.apiCode = details.apiCode;
     this.body = details.body;
+  }
+}
+
+/** A request, or the wait for the next stream chunk, exceeded `timeoutMs`. */
+export class TimeoutError extends MalibuError {
+  constructor(message: string) {
+    super("timeout", message);
+    this.name = "TimeoutError";
+  }
+}
+
+/** The caller's `signal` was aborted; `cause` is `signal.reason`. */
+export class AbortError extends MalibuError {
+  constructor(message: string, options: { cause: unknown }) {
+    super("aborted", message, options);
+    this.name = "AbortError";
   }
 }

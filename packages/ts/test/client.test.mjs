@@ -1,15 +1,19 @@
 import assert from "node:assert/strict";
+import { getEventListeners } from "node:events";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { after, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 import {
+  AbortError,
   ApiError,
   MalibuClient,
   MalibuError,
   SseDecoder,
+  TimeoutError,
   verifyReceiptBundle,
 } from "../dist/index.js";
 
@@ -42,7 +46,11 @@ async function startServer(handler) {
   return {
     url: `http://127.0.0.1:${address.port}`,
     requests,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections();
+      }),
   };
 }
 
@@ -419,6 +427,330 @@ test("transport failures surface as MalibuError with code http", async () => {
       return true;
     },
   );
+});
+
+function isTimeout(method, path, timeoutMs) {
+  return (error) => {
+    assert.ok(error instanceof TimeoutError && error instanceof MalibuError, String(error));
+    assert.equal(error.code, "timeout");
+    assert.equal(error.name, "TimeoutError");
+    assert.equal(error.message, `${method} ${path} timed out after ${timeoutMs} ms`);
+    return true;
+  };
+}
+
+function isAbort(reason) {
+  return (error) => {
+    assert.ok(error instanceof AbortError && error instanceof MalibuError, String(error));
+    assert.equal(error.code, "aborted");
+    assert.equal(error.name, "AbortError");
+    assert.equal(error.cause, reason);
+    return true;
+  };
+}
+
+const abortListeners = (signal) => getEventListeners(signal, "abort").length;
+
+const chatRequest = { model: "m", messages: [{ role: "user", content: "hi" }] };
+const messagesRequest = { ...chatRequest, max_tokens: 16 };
+
+const stalls = {
+  "before the headers": () => {},
+  "inside the body": (res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.write("[");
+  },
+  "by trickling the body": async (res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    while (!res.destroyed) {
+      res.write(" ");
+      await delay(20);
+    }
+  },
+};
+for (const [where, stall] of Object.entries(stalls)) {
+  test(`timeoutMs ends every non-streaming call when the server stalls ${where}`, { timeout: 5000 }, async () => {
+    const server = await startServer((record, res) => stall(res));
+    servers.push(server);
+    const client = new MalibuClient({ apiKey: "k", baseUrl: server.url, timeoutMs: 300 });
+    await Promise.all([
+      assert.rejects(client.markets(), isTimeout("GET", "/v1/exchange/markets", 300)),
+      assert.rejects(client.keyRing(), isTimeout("GET", "/v1/exchange/public-keys", 300)),
+      assert.rejects(client.wellKnownKeys(), isTimeout("GET", "/v1/exchange/.well-known/keys.json", 300)),
+      assert.rejects(client.chatCompletion(chatRequest), isTimeout("POST", "/v1/chat/completions", 300)),
+      assert.rejects(client.messages(messagesRequest), isTimeout("POST", "/v1/messages", 300)),
+    ]);
+  });
+}
+
+test("timeoutMs and signal end calls whose error response body stalls", { timeout: 5000 }, async () => {
+  const server = await startServer((record, res) => {
+    res.writeHead(503);
+    res.write("over");
+  });
+  servers.push(server);
+  const client = new MalibuClient({ apiKey: "k", baseUrl: server.url, timeoutMs: 300 });
+  const reason = new Error("shutdown");
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(reason), 100);
+  await Promise.all([
+    assert.rejects(client.markets(), isTimeout("GET", "/v1/exchange/markets", 300)),
+    assert.rejects(client.chatCompletionStream(chatRequest), isTimeout("POST", "/v1/chat/completions", 300)),
+    assert.rejects(client.wellKnownKeys({ signal: controller.signal }), isAbort(reason)),
+  ]);
+});
+
+test("publicKeys shares one time limit with its 404 fallback and closes the 404 body", { timeout: 5000 }, async () => {
+  let closed404 = false;
+  const server = await startServer(async (record, res) => {
+    if (record.url !== "/v1/exchange/public-keys") return;
+    await delay(600);
+    res.on("close", () => (closed404 = !res.writableFinished));
+    res.writeHead(404);
+    res.write("not");
+  });
+  servers.push(server);
+  const client = MalibuClient.anonymous({ baseUrl: server.url, timeoutMs: 1000 });
+  const start = performance.now();
+  await assert.rejects(client.publicKeys(), isTimeout("GET", "/v1/exchange/.well-known/keys.json", 1000));
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 1500, `took ${elapsed} ms`);
+  assert.equal(server.requests.length, 2);
+  assert.equal(closed404, true);
+});
+
+test("publicKeys falls back when a custom fetch has already read the 404 body", async () => {
+  const server = await startServer((record, res) => {
+    if (record.url === "/v1/exchange/public-keys") jsonResponse(res, 404, {});
+    else jsonResponse(res, 200, { keys: [{ kid: "k1", purpose: "receipt", pubkey_b64: vectors.keys.exchange_pub_b64 }] });
+  });
+  servers.push(server);
+  const client = MalibuClient.anonymous({
+    baseUrl: server.url,
+    fetch: async (url, init) => {
+      const response = await fetch(url, init);
+      if (!response.ok) await response.text();
+      return response;
+    },
+  });
+  assert.equal((await client.publicKeys())[0].kid, "k1");
+});
+
+test("a per-call timeoutMs overrides the client's, and null disables it", { timeout: 5000 }, async () => {
+  const server = await startServer(async (record, res) => {
+    await delay(400);
+    jsonResponse(res, 200, record.url === "/v1/exchange/markets" ? [] : sampleChat);
+  });
+  servers.push(server);
+  const short = new MalibuClient({ apiKey: "k", baseUrl: server.url, timeoutMs: 100 });
+  const unlimited = new MalibuClient({ apiKey: "k", baseUrl: server.url, timeoutMs: null });
+  await Promise.all([
+    assert.rejects(short.markets(), isTimeout("GET", "/v1/exchange/markets", 100)),
+    short.markets({ timeoutMs: null }),
+    short.chatCompletion(chatRequest, { timeoutMs: 4000 }),
+    unlimited.markets(),
+    assert.rejects(unlimited.markets({ timeoutMs: 100 }), isTimeout("GET", "/v1/exchange/markets", 100)),
+  ]);
+});
+
+test("signal cancels every non-streaming call and is released afterwards", { timeout: 5000 }, async () => {
+  let requests = 0;
+  let closed = 0;
+  const server = await startServer((record, res) => {
+    requests += 1;
+    res.on("close", () => (closed += 1));
+    if (record.method === "GET") return;
+    res.writeHead(200);
+    res.write("{");
+  });
+  servers.push(server);
+  const client = new MalibuClient({ apiKey: "k", baseUrl: server.url });
+  const controller = new AbortController();
+  const { signal } = controller;
+  const reason = { why: "user pressed stop" };
+  const calls = [
+    client.markets({ signal }),
+    client.publicKeys({ signal }),
+    client.wellKnownKeys({ signal }),
+    client.keyRing({ signal }),
+    client.chatCompletion(chatRequest, { signal }),
+    client.messages(messagesRequest, { signal, timeoutMs: null }),
+  ].map((call) => assert.rejects(call, isAbort(reason)));
+  while (requests < calls.length) await delay(5);
+  await delay(50);
+  controller.abort(reason);
+  await Promise.all(calls);
+  assert.equal(abortListeners(signal), 0);
+  while (closed < calls.length) await delay(5);
+
+  await assert.rejects(client.markets({ signal }), isAbort(reason));
+  assert.equal(server.requests.length, calls.length, "an aborted signal must not send a request");
+});
+
+test("signal cancels a stream, and is released however the stream ends", { timeout: 5000 }, async () => {
+  let open = 0;
+  const server = await startServer((record, res) => {
+    open += 1;
+    res.on("close", () => (open -= 1));
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"id":"a"}\n\ndata: {"id":"b"}\n\n');
+    if (record.body.model === "done") res.write("data: [DONE]\n\n");
+    if (record.body.model === "eof") res.end();
+    if (record.body.model === "bad") res.write("data: {\n\n");
+  });
+  servers.push(server);
+  const client = new MalibuClient({ apiKey: "k", baseUrl: server.url });
+  const controller = new AbortController();
+  const { signal } = controller;
+  const start = async (model) =>
+    (await client.chatCompletionStream({ ...chatRequest, model }, { signal })).events;
+  const drain = async (events) => {
+    const ids = [];
+    for await (const chunk of events) ids.push(chunk.id);
+    return ids;
+  };
+
+  assert.deepEqual(await drain(await start("done")), ["a", "b"]);
+  assert.equal(abortListeners(signal), 0, "[DONE]");
+  assert.deepEqual(await drain(await start("eof")), ["a", "b"]);
+  assert.equal(abortListeners(signal), 0, "end of body");
+  await assert.rejects(drain(await start("bad")), (error) => error.code === "json");
+  assert.equal(abortListeners(signal), 0, "parse error");
+  for await (const chunk of await start("stall")) {
+    assert.equal(chunk.id, "a");
+    break;
+  }
+  assert.equal(abortListeners(signal), 0, "break");
+
+  const stop = new AbortController();
+  const stopped = await client.chatCompletionStream(chatRequest, { signal: stop.signal });
+  for await (const chunk of stopped.events) {
+    assert.equal(chunk.id, "a");
+    stop.abort();
+    break;
+  }
+  const late = new AbortController();
+  const { events } = await client.chatCompletionStream(chatRequest, { signal: late.signal });
+  assert.equal((await events.next()).value.id, "a");
+  late.abort("late");
+  await assert.rejects(events.next(), isAbort("late"));
+
+  const waiting = await start("stall");
+  await waiting.next();
+  await waiting.next();
+  const idle = await start("stall");
+  await idle.next();
+  await idle.next();
+  assert.equal(abortListeners(signal), 2);
+  const pending = assert.rejects(waiting.next(), isAbort("stop"));
+  controller.abort("stop");
+  await pending;
+  await assert.rejects(idle.next(), isAbort("stop"));
+  assert.equal(abortListeners(signal), 0, "abort");
+  while (open > 0) await delay(5);
+});
+
+test("timeoutMs ends a stream that stalls before the headers or between chunks", { timeout: 5000 }, async () => {
+  const server = await startServer((record, res) => {
+    if (record.url === "/v1/messages") return;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('data: {"id":"first"}\n\n');
+  });
+  servers.push(server);
+  const client = new MalibuClient({ apiKey: "k", baseUrl: server.url, timeoutMs: 1000 });
+  await assert.rejects(client.messagesStream(messagesRequest), isTimeout("POST", "/v1/messages", 1000));
+
+  const { events } = await client.chatCompletionStream(chatRequest);
+  assert.equal((await events.next()).value.id, "first");
+  await assert.rejects(events.next(), isTimeout("POST", "/v1/chat/completions", 1000));
+});
+
+test("a healthy stream outlives timeoutMs, even when the caller is slow to read it", async () => {
+  const server = await startServer(async (record, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (let i = 0; i < 25; i += 1) {
+      res.write(`data: {"id":"${i}"}\n\n`);
+      await delay(100);
+    }
+    res.end("data: [DONE]\n\n");
+  });
+  servers.push(server);
+  const client = new MalibuClient({ apiKey: "k", baseUrl: server.url, timeoutMs: 1000 });
+  const { events } = await client.chatCompletionStream(chatRequest);
+  const ids = [];
+  for await (const chunk of events) {
+    ids.push(chunk.id);
+    if (ids.length === 1) await delay(1200);
+  }
+  assert.deepEqual(ids, Array.from({ length: 25 }, (_, i) => String(i)));
+});
+
+test("a custom fetch gets an abort signal, and is timed out even if it ignores it", { timeout: 5000 }, async () => {
+  servers.push(await startServer(() => {})); // The SDK timer alone does not keep the process alive.
+  let signal;
+  const client = MalibuClient.anonymous({
+    timeoutMs: 100,
+    fetch: (url, init) => {
+      signal = init.signal;
+      return new Promise(() => {});
+    },
+  });
+  await assert.rejects(client.markets(), isTimeout("GET", "/v1/exchange/markets", 100));
+  assert.equal(signal.aborted, true);
+});
+
+test("a stream body that ignores the signal is still timed out", { timeout: 5000 }, async () => {
+  servers.push(await startServer(() => {})); // The SDK timer alone does not keep the process alive.
+  async function* body() {
+    yield 'data: {"id":"x"}\n\n';
+    await new Promise(() => {});
+  }
+  const client = new MalibuClient({
+    apiKey: "k",
+    timeoutMs: 100,
+    fetch: async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => "", body: body() }),
+  });
+  const { events } = await client.chatCompletionStream(chatRequest);
+  assert.equal((await events.next()).value.id, "x");
+  await assert.rejects(events.next(), isTimeout("POST", "/v1/chat/completions", 100));
+});
+
+test("leaving a stream early closes a custom fetch body", async () => {
+  let closed = false;
+  async function* body() {
+    try {
+      while (true) yield 'data: {"id":"x"}\n\n';
+    } finally {
+      closed = true;
+    }
+  }
+  const client = new MalibuClient({
+    apiKey: "k",
+    fetch: async () => ({ ok: true, status: 200, headers: new Headers(), text: async () => "", body: body() }),
+  });
+  const { events } = await client.chatCompletionStream(chatRequest);
+  for await (const chunk of events) {
+    assert.equal(chunk.id, "x");
+    break;
+  }
+  assert.equal(closed, true);
+});
+
+test("an invalid timeoutMs throws RangeError before a request is sent", async () => {
+  let fetches = 0;
+  const fetch = async () => {
+    fetches += 1;
+    return { ok: true, status: 200, headers: new Headers(), text: async () => "[]", body: null };
+  };
+  const client = new MalibuClient({ fetch });
+  for (const timeoutMs of [0, -1, NaN, Infinity, 2 ** 31, "1000"]) {
+    assert.throws(() => new MalibuClient({ fetch, timeoutMs }), RangeError);
+    await assert.rejects(client.markets({ timeoutMs }), RangeError);
+    await assert.rejects(client.chatCompletionStream(chatRequest, { timeoutMs }), RangeError);
+  }
+  assert.equal(fetches, 0);
+  await client.markets({ timeoutMs: 2 ** 31 - 1 });
+  assert.equal(fetches, 1);
 });
 
 test("SseDecoder handles comments, multiline data, CRLF and unterminated events", () => {

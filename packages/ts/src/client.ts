@@ -1,4 +1,4 @@
-import { ApiError, MalibuError } from "./errors.js";
+import { AbortError, ApiError, MalibuError, TimeoutError } from "./errors.js";
 import { isPlainObject } from "./jcs.js";
 import { KeyRing, type PublicKeyEntry } from "./keys.js";
 import { SseDecoder, type SseEvent } from "./sse.js";
@@ -16,6 +16,10 @@ import type {
 export const DEFAULT_BASE_URL = "https://exchange.malibu.tech";
 /** Default `anthropic-version` header sent to `POST /v1/messages`. */
 export const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
+/** Default `ClientOptions.timeoutMs`. */
+const DEFAULT_TIMEOUT_MS = 60_000;
+/** Longest delay `setTimeout` accepts; it fires after 1 ms for anything larger. */
+const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 /** Minimal fetch response shape needed by the client (works with Node's fetch or any wrapper). */
 export interface FetchLikeResponse {
@@ -29,11 +33,19 @@ export interface FetchLikeResponse {
 /** Minimal fetch function type accepted by `ClientOptions.fetch`. */
 export type FetchLike = (
   url: string,
-  init: { method: string; headers: Record<string, string>; body?: string },
+  init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal },
 ) => Promise<FetchLikeResponse>;
 
+/** Per-call limits accepted by every request method. */
+export interface CallOptions {
+  /** Overrides `ClientOptions.timeoutMs` for this call; `null` disables the timeout. */
+  timeoutMs?: number | null;
+  /** Cancels the call, or the stream it returned, with an `AbortError`. */
+  signal?: AbortSignal;
+}
+
 /** Per-request headers and options. Unset fields are omitted from the request. */
-export interface RequestOptions {
+export interface RequestOptions extends CallOptions {
   /** `X-CE-Pin-Offer`: pin the request to one offer id. */
   pinOffer?: string;
   /** `X-CE-Free-Only`: only $0 promo offers may serve the request. */
@@ -59,9 +71,15 @@ export interface ClientOptions {
   /** API root; defaults to `https://exchange.malibu.tech`. */
   baseUrl?: string;
   /** Default request options applied to every call. */
-  defaultOptions?: RequestOptions;
+  defaultOptions?: Omit<RequestOptions, keyof CallOptions>;
   /** Override the fetch implementation (defaults to global `fetch`). */
   fetch?: FetchLike;
+  /**
+   * Time limit in milliseconds for each call, including the response body; defaults to 60000.
+   * For streams it limits the wait for the headers and then for each chunk, not the total duration.
+   * `null` disables the timeout.
+   */
+  timeoutMs?: number | null;
 }
 
 /** Response headers exposed by the exchange on inference calls. */
@@ -164,12 +182,13 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function buildApiError(response: FetchLikeResponse): Promise<ApiError> {
+async function buildApiError(response: FetchLikeResponse, limit: CallLimit): Promise<ApiError> {
   const status = response.status;
   let body = "";
   try {
-    body = await response.text();
-  } catch {
+    body = await limit.race(() => response.text());
+  } catch (error) {
+    if (limit.failure !== undefined) throw limit.failure;
     // Keep an empty body when the error response could not be read.
   }
 
@@ -194,7 +213,88 @@ async function buildApiError(response: FetchLikeResponse): Promise<ApiError> {
   return new ApiError(status, message, { apiCode, body });
 }
 
-type FetchInit = { method: string; headers: Record<string, string>; body?: string };
+/** Release the connection of a response that will not be read. */
+async function discardBody(response: FetchLikeResponse): Promise<void> {
+  try {
+    await response.body?.[Symbol.asyncIterator]().return?.();
+  } catch {
+    // A `fetch` override may already have read or locked the body.
+  }
+}
+
+type FetchInit = Parameters<FetchLike>[1];
+
+function checkTimeout(timeoutMs: number | null): number | null {
+  if (timeoutMs !== null && !(typeof timeoutMs === "number" && timeoutMs > 0 && timeoutMs <= MAX_TIMEOUT_MS)) {
+    throw new RangeError(`timeoutMs must be null or a number above 0 and at most ${MAX_TIMEOUT_MS}`);
+  }
+  return timeoutMs;
+}
+
+/** Applies `timeoutMs` and the caller's `signal` to one call, even if a `fetch` override ignores its signal. */
+class CallLimit {
+  /** Set once the call has timed out or been aborted. */
+  failure: TimeoutError | AbortError | undefined;
+  /** Current request, for error messages. */
+  what = "request";
+  private readonly controller = new AbortController();
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private rejectPending: ((error: unknown) => void) | undefined;
+
+  constructor(
+    private readonly timeoutMs: number | null,
+    private readonly callerSignal: AbortSignal | undefined,
+  ) {
+    callerSignal?.addEventListener("abort", this.onAbort);
+    if (callerSignal?.aborted) this.onAbort();
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  startTimer(): void {
+    this.stopTimer();
+    if (this.timeoutMs === null || this.failure !== undefined) return;
+    this.timer = setTimeout(
+      () => this.fail(new TimeoutError(`${this.what} timed out after ${this.timeoutMs} ms`)),
+      this.timeoutMs,
+    );
+    this.timer.unref?.();
+  }
+
+  stopTimer(): void {
+    clearTimeout(this.timer);
+  }
+
+  /** Settle with `work`, or reject with `failure` as soon as there is one. */
+  race<T>(work: () => Promise<T>): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      if (this.failure !== undefined) {
+        reject(this.failure);
+        return;
+      }
+      this.rejectPending = reject;
+      Promise.resolve(work()).then(resolve, reject);
+    });
+  }
+
+  close(): void {
+    this.stopTimer();
+    this.callerSignal?.removeEventListener("abort", this.onAbort);
+  }
+
+  private readonly onAbort = (): void => {
+    this.fail(new AbortError(`${this.what} aborted`, { cause: this.callerSignal?.reason }));
+  };
+
+  private fail(error: TimeoutError | AbortError): void {
+    this.failure = error;
+    this.close();
+    this.rejectPending?.(error);
+    this.controller.abort(error);
+  }
+}
 
 /** Typed client for the Malibu Exchange HTTP API. */
 export class MalibuClient {
@@ -202,6 +302,7 @@ export class MalibuClient {
   private readonly authKey: string | undefined;
   private readonly defaultOptions: RequestOptions;
   private readonly fetchImpl: FetchLike;
+  private readonly timeoutMs: number | null;
 
   constructor(options: ClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
@@ -216,6 +317,7 @@ export class MalibuClient {
       throw new MalibuError("http", "global fetch is not available; Node.js 20+ is required");
     }
     this.fetchImpl = fetchImpl;
+    this.timeoutMs = checkTimeout(options.timeoutMs === undefined ? DEFAULT_TIMEOUT_MS : options.timeoutMs);
   }
 
   /** Unauthenticated client (enough for markets and key endpoints). */
@@ -228,7 +330,25 @@ export class MalibuClient {
     return this.baseUrl;
   }
 
+  private startCall(options: CallOptions | undefined): CallLimit {
+    const timeoutMs = options?.timeoutMs === undefined ? this.timeoutMs : checkTimeout(options.timeoutMs);
+    const limit = new CallLimit(timeoutMs, options?.signal);
+    limit.startTimer();
+    return limit;
+  }
+
+  /** Run a non-streaming call under one limit, from the first request to the last body byte. */
+  private async withLimit<T>(options: CallOptions | undefined, run: (limit: CallLimit) => Promise<T>): Promise<T> {
+    const limit = this.startCall(options);
+    try {
+      return await run(limit);
+    } finally {
+      limit.close();
+    }
+  }
+
   private async sendRaw(
+    limit: CallLimit,
     method: "GET" | "POST",
     path: string,
     body: unknown,
@@ -238,18 +358,21 @@ export class MalibuClient {
   ): Promise<FetchLikeResponse> {
     const merged = options === undefined ? this.defaultOptions : mergeOptions(this.defaultOptions, options);
     const headers = buildHeaders(this.authKey, merged, anthropic, accept, body !== undefined);
-    const init: FetchInit = { method, headers };
+    const init: FetchInit = { method, headers, signal: limit.signal };
     if (body !== undefined) {
       init.body = JSON.stringify(body);
     }
+    limit.what = `${method} ${path}`;
     try {
-      return await this.fetchImpl(`${this.baseUrl}${path}`, init);
+      return await limit.race(() => this.fetchImpl(`${this.baseUrl}${path}`, init));
     } catch (error) {
+      if (limit.failure !== undefined) throw limit.failure;
       throw new MalibuError("http", `request failed: ${errorMessage(error)}`, { cause: error });
     }
   }
 
   private async sendOk(
+    limit: CallLimit,
     method: "GET" | "POST",
     path: string,
     body: unknown,
@@ -257,18 +380,19 @@ export class MalibuClient {
     anthropic: boolean,
     accept: string,
   ): Promise<FetchLikeResponse> {
-    const response = await this.sendRaw(method, path, body, options, anthropic, accept);
+    const response = await this.sendRaw(limit, method, path, body, options, anthropic, accept);
     if (!response.ok) {
-      throw await buildApiError(response);
+      throw await buildApiError(response, limit);
     }
     return response;
   }
 
-  private async decodeJson(response: FetchLikeResponse, what: string): Promise<unknown> {
+  private async decodeJson(limit: CallLimit, response: FetchLikeResponse, what: string): Promise<unknown> {
     let text: string;
     try {
-      text = await response.text();
+      text = await limit.race(() => response.text());
     } catch (error) {
+      if (limit.failure !== undefined) throw limit.failure;
       throw new MalibuError("http", `failed to read ${what} response: ${errorMessage(error)}`, {
         cause: error,
       });
@@ -282,8 +406,8 @@ export class MalibuClient {
     }
   }
 
-  private async decodeObject<T>(response: FetchLikeResponse, what: string): Promise<T> {
-    const body = await this.decodeJson(response, what);
+  private async decodeObject<T>(limit: CallLimit, response: FetchLikeResponse, what: string): Promise<T> {
+    const body = await this.decodeJson(limit, response, what);
     if (!isPlainObject(body)) {
       throw new MalibuError("http", `${what} response must be a JSON object`);
     }
@@ -304,27 +428,36 @@ export class MalibuClient {
    * 404 (production serves the key ring at the spec-documented
    * `.well-known/keys.json`).
    */
-  async publicKeys(): Promise<PublicKeyEntry[]> {
-    const response = await this.sendRaw(
-      "GET",
-      "/v1/exchange/public-keys",
-      undefined,
-      undefined,
-      false,
-      "application/json",
-    );
-    if (response.status === 404) {
-      return this.wellKnownKeys();
-    }
-    if (!response.ok) {
-      throw await buildApiError(response);
-    }
-    return this.decodeKeys(await this.decodeJson(response, "public-keys"));
+  async publicKeys(options?: CallOptions): Promise<PublicKeyEntry[]> {
+    return this.withLimit(options, async (limit) => {
+      const response = await this.sendRaw(
+        limit,
+        "GET",
+        "/v1/exchange/public-keys",
+        undefined,
+        undefined,
+        false,
+        "application/json",
+      );
+      if (response.status === 404) {
+        void discardBody(response);
+        return this.fetchWellKnownKeys(limit);
+      }
+      if (!response.ok) {
+        throw await buildApiError(response, limit);
+      }
+      return this.decodeKeys(await this.decodeJson(limit, response, "public-keys"));
+    });
   }
 
   /** `GET /v1/exchange/.well-known/keys.json`: active and historical keys. */
-  async wellKnownKeys(): Promise<PublicKeyEntry[]> {
+  async wellKnownKeys(options?: CallOptions): Promise<PublicKeyEntry[]> {
+    return this.withLimit(options, (limit) => this.fetchWellKnownKeys(limit));
+  }
+
+  private async fetchWellKnownKeys(limit: CallLimit): Promise<PublicKeyEntry[]> {
     const response = await this.sendOk(
+      limit,
       "GET",
       "/v1/exchange/.well-known/keys.json",
       undefined,
@@ -332,29 +465,32 @@ export class MalibuClient {
       false,
       "application/json",
     );
-    return this.decodeKeys(await this.decodeJson(response, "well-known keys"));
+    return this.decodeKeys(await this.decodeJson(limit, response, "well-known keys"));
   }
 
   /** Fetch the live key document and return a [`KeyRing`]. */
-  async keyRing(): Promise<KeyRing> {
-    return new KeyRing(await this.publicKeys());
+  async keyRing(options?: CallOptions): Promise<KeyRing> {
+    return new KeyRing(await this.publicKeys(options));
   }
 
   /** `GET /v1/exchange/markets`: public model summaries. */
-  async markets(): Promise<MarketSummary[]> {
-    const response = await this.sendOk(
-      "GET",
-      "/v1/exchange/markets",
-      undefined,
-      undefined,
-      false,
-      "application/json",
-    );
-    const body = await this.decodeJson(response, "markets");
-    if (!Array.isArray(body)) {
-      throw new MalibuError("http", "markets response must be a JSON array");
-    }
-    return body as MarketSummary[];
+  async markets(options?: CallOptions): Promise<MarketSummary[]> {
+    return this.withLimit(options, async (limit) => {
+      const response = await this.sendOk(
+        limit,
+        "GET",
+        "/v1/exchange/markets",
+        undefined,
+        undefined,
+        false,
+        "application/json",
+      );
+      const body = await this.decodeJson(limit, response, "markets");
+      if (!Array.isArray(body)) {
+        throw new MalibuError("http", "markets response must be a JSON array");
+      }
+      return body as MarketSummary[];
+    });
   }
 
   /** `POST /v1/chat/completions` (non-streaming). */
@@ -370,17 +506,20 @@ export class MalibuClient {
     request: ChatCompletionRequest,
     options?: RequestOptions,
   ): Promise<{ meta: ResponseMeta; body: ChatCompletionResponse }> {
-    const response = await this.sendOk(
-      "POST",
-      "/v1/chat/completions",
-      request,
-      options,
-      false,
-      "application/json",
-    );
-    const meta = responseMeta(response.headers);
-    const body = await this.decodeObject<ChatCompletionResponse>(response, "chat completion");
-    return { meta, body };
+    return this.withLimit(options, async (limit) => {
+      const response = await this.sendOk(
+        limit,
+        "POST",
+        "/v1/chat/completions",
+        request,
+        options,
+        false,
+        "application/json",
+      );
+      const meta = responseMeta(response.headers);
+      const body = await this.decodeObject<ChatCompletionResponse>(limit, response, "chat completion");
+      return { meta, body };
+    });
   }
 
   /**
@@ -394,16 +533,9 @@ export class MalibuClient {
     options?: RequestOptions,
   ): Promise<{ meta: ResponseMeta; events: AsyncGenerator<ChatCompletionChunk> }> {
     const streaming: ChatCompletionRequest = { ...request, stream: true };
-    const response = await this.sendOk(
-      "POST",
-      "/v1/chat/completions",
-      streaming,
-      options,
-      false,
-      "text/event-stream",
-    );
+    const { limit, response } = await this.openStream("/v1/chat/completions", streaming, options, false);
     const meta = responseMeta(response.headers);
-    return { meta, events: this.parseChatStream(response) };
+    return { meta, events: this.parseChatStream(limit, response) };
   }
 
   /** `POST /v1/messages` (Anthropic-compatible, non-streaming). */
@@ -419,17 +551,20 @@ export class MalibuClient {
     request: MessagesRequest,
     options?: RequestOptions,
   ): Promise<{ meta: ResponseMeta; body: AnthropicMessagesResponse }> {
-    const response = await this.sendOk(
-      "POST",
-      "/v1/messages",
-      request,
-      options,
-      true,
-      "application/json",
-    );
-    const meta = responseMeta(response.headers);
-    const body = await this.decodeObject<AnthropicMessagesResponse>(response, "messages");
-    return { meta, body };
+    return this.withLimit(options, async (limit) => {
+      const response = await this.sendOk(
+        limit,
+        "POST",
+        "/v1/messages",
+        request,
+        options,
+        true,
+        "application/json",
+      );
+      const meta = responseMeta(response.headers);
+      const body = await this.decodeObject<AnthropicMessagesResponse>(limit, response, "messages");
+      return { meta, body };
+    });
   }
 
   /**
@@ -443,29 +578,66 @@ export class MalibuClient {
     options?: RequestOptions,
   ): Promise<{ meta: ResponseMeta; events: AsyncGenerator<AnthropicStreamEvent> }> {
     const streaming: MessagesRequest = { ...request, stream: true };
-    const response = await this.sendOk(
-      "POST",
-      "/v1/messages",
-      streaming,
-      options,
-      true,
-      "text/event-stream",
-    );
+    const { limit, response } = await this.openStream("/v1/messages", streaming, options, true);
     const meta = responseMeta(response.headers);
-    return { meta, events: this.parseMessagesStream(response) };
+    return { meta, events: this.parseMessagesStream(limit, response) };
   }
 
-  private async *iterateEvents(response: FetchLikeResponse): AsyncGenerator<SseEvent> {
-    const body = response.body;
-    if (body === null) {
-      throw new MalibuError("http", "streaming response has no body");
+  /** Send a streaming request; the returned limit stays open until `iterateEvents` ends. */
+  private async openStream(
+    path: string,
+    request: unknown,
+    options: RequestOptions | undefined,
+    anthropic: boolean,
+  ): Promise<{ limit: CallLimit; response: FetchLikeResponse }> {
+    const limit = this.startCall(options);
+    try {
+      const response = await this.sendOk(limit, "POST", path, request, options, anthropic, "text/event-stream");
+      limit.stopTimer();
+      return { limit, response };
+    } catch (error) {
+      limit.close();
+      throw error;
     }
+  }
+
+  private async *readChunks(limit: CallLimit, response: FetchLikeResponse): AsyncGenerator<Uint8Array | string> {
+    let chunks: AsyncIterator<Uint8Array | string> | undefined;
+    let reading = false;
+    try {
+      if (response.body === null) {
+        throw new MalibuError("http", "streaming response has no body");
+      }
+      const iterator = (chunks = response.body[Symbol.asyncIterator]());
+      while (true) {
+        reading = true;
+        limit.startTimer();
+        const next = await limit.race(() => iterator.next());
+        limit.stopTimer();
+        if (next.done) {
+          chunks = undefined;
+          return;
+        }
+        reading = false;
+        yield next.value;
+      }
+    } finally {
+      limit.close();
+      const closed = chunks?.return?.();
+      // After a failure, closing the body can reject, or never finish if it ignores the signal.
+      if (reading || limit.failure !== undefined) closed?.catch(() => {});
+      else await closed;
+    }
+  }
+
+  private async *iterateEvents(limit: CallLimit, response: FetchLikeResponse): AsyncGenerator<SseEvent> {
     const decoder = new TextDecoder("utf-8");
     const sse = new SseDecoder();
-    for await (const chunk of body) {
+    for await (const chunk of this.readChunks(limit, response)) {
       const text =
         typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
       for (const event of sse.push(text)) {
+        if (limit.failure !== undefined) throw limit.failure;
         yield event;
       }
     }
@@ -478,9 +650,10 @@ export class MalibuClient {
   }
 
   private async *parseChatStream(
+    limit: CallLimit,
     response: FetchLikeResponse,
   ): AsyncGenerator<ChatCompletionChunk> {
-    for await (const event of this.iterateEvents(response)) {
+    for await (const event of this.iterateEvents(limit, response)) {
       const data = event.data.trim();
       if (data === "[DONE]") {
         return;
@@ -502,9 +675,10 @@ export class MalibuClient {
   }
 
   private async *parseMessagesStream(
+    limit: CallLimit,
     response: FetchLikeResponse,
   ): AsyncGenerator<AnthropicStreamEvent> {
-    for await (const event of this.iterateEvents(response)) {
+    for await (const event of this.iterateEvents(limit, response)) {
       const data = event.data.trim();
       if (data === "[DONE]") {
         return;
