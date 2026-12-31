@@ -3,9 +3,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { BID_SCHEMA, signBid, verifySignedBid } from "./bid.mjs";
+import { BID_SCHEMA, parseManifest, signBid, verifySignedBid } from "./bid.mjs";
 import { isPlainObject, isSafeUint } from "./jcs.mjs";
 import { loadSigningKey, publicKeyB64FromPrivateKey } from "./keys.mjs";
+import { isWithinHours } from "./schedule.mjs";
 
 const REQUEST_TIMEOUT_MS = 10000;
 
@@ -154,10 +155,36 @@ function demandCeilingFor(targets, modelId) {
   return ceiling;
 }
 
+/** The active_hours_utc list that keeps the offer unpublished at nowMs, or null. */
+function closedHours(config, offer, nowMs) {
+  const hours = offer.active_hours_utc ?? config.provider.active_hours_utc;
+  return hours && !isWithinHours(hours, nowMs) ? hours : null;
+}
+
+/** Remove closed offers from the published manifest, so that an exchange outage cannot keep them up. */
+function withdrawClosedOffers(config, manifestPath, nowMs, publish) {
+  const closed = config.offers.filter((offer) => closedHours(config, offer, nowMs)).map((offer) => offer.offer_id);
+  if (closed.length === 0) return;
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    parseManifest(manifest);
+  } catch {
+    return; // Missing or unusable: nothing is on offer from it.
+  }
+  const bids = manifest.bids.filter((bid) => !closed.includes(bid?.offer_id));
+  if (bids.length === manifest.bids.length) return;
+  // Old bids keep the epoch they were signed for. Otherwise publish() has to know about the
+  // withdrawal, or the backend gate could write the closed offer back.
+  if (manifest.seq_epoch !== (config.provider.seq_epoch ?? 1)) writeManifest(manifestPath, manifest.seq_epoch, bids);
+  else publish(bids);
+}
+
 /**
  * One pricing iteration: poll standing-demand and live offers for each
  * configured model, compute floor-safe quotes, sign ce-bid/v1 bids and
- * atomically write the manifest file. Returns a summary of the quotes.
+ * atomically write the manifest file. Offers outside their active hours are
+ * left out. Returns a summary of the quotes.
  * `publish` can replace the manifest write; it returns the offers it left out.
  */
 export async function priceOnce(input) {
@@ -178,6 +205,7 @@ export async function priceOnce(input) {
   if (typeof fetchImpl !== "function") {
     throw new Error("fetch is not available; Node.js 20+ is required");
   }
+  withdrawClosedOffers(config, manifestPath, now(), publish);
   const baseUrl = config.exchange.base_url.replace(/\/+$/, "");
   const demandDoc = await getJson(fetchImpl, `${baseUrl}/v1/exchange/standing-demand`, signal);
   if (!isPlainObject(demandDoc) || !Array.isArray(demandDoc.targets)) {
@@ -191,10 +219,19 @@ export async function priceOnce(input) {
   const offersCache = new Map();
   const signedBids = [];
   const summary = [];
+  const closed = [];
   const issuedAtMs = now();
   const sessionState = state ?? createPricingState();
 
   for (const offer of config.offers) {
+    const hours = closedHours(config, offer, issuedAtMs);
+    if (hours) {
+      closed.push({
+        offer_id: offer.offer_id,
+        reason: `outside active_hours_utc (${hours.join(", ")})`,
+      });
+      continue;
+    }
     if (!offersCache.has(offer.model_id)) {
       const liveOffers = await getJson(
         fetchImpl,
@@ -317,7 +354,9 @@ export async function priceOnce(input) {
     });
   }
 
-  const paused = publish(signedBids);
+  const closedIds = new Set(closed.map((offer) => offer.offer_id));
+  const heldBack = publish(signedBids).filter((offer) => !closedIds.has(offer.offer_id));
+  const paused = [...closed, ...heldBack];
   const pausedIds = new Set(paused.map((offer) => offer.offer_id));
   const offers = summary.filter((offer) => !pausedIds.has(offer.offer_id));
 
