@@ -45,10 +45,10 @@ export function describeError(error, signal, timeoutMs) {
 }
 
 /**
- * Fetch a JSON endpoint and measure total latency.
+ * Fetch a JSON endpoint and measure total latency. An optional caller `signal` cancels it early.
  * Returns `{ status, ok, headers, text, json, jsonError, ms }`.
  */
-export async function requestJson({ url, method = "GET", headers = {}, body, timeoutMs }) {
+export async function requestJson({ url, method = "GET", headers = {}, body, timeoutMs, signal: stop }) {
   const { signal, cancel, timedOut } = timeoutSignal(timeoutMs);
   const started = performance.now();
   try {
@@ -56,7 +56,7 @@ export async function requestJson({ url, method = "GET", headers = {}, body, tim
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal,
+      signal: stop ? AbortSignal.any([signal, stop]) : signal,
     });
     const text = await response.text();
     const ms = performance.now() - started;
