@@ -1,6 +1,8 @@
 export {
+  AbortError,
   ApiError,
   MalibuError,
+  TimeoutError,
   type MalibuErrorCode,
 } from "./errors.js";
 export { decodeStrict, encodeUnpadded } from "./base64url.js";
@@ -84,6 +86,7 @@ export {
   DEFAULT_ANTHROPIC_VERSION,
   DEFAULT_BASE_URL,
   MalibuClient,
+  type CallOptions,
   type ClientOptions,
   type FetchLike,
   type FetchLikeResponse,

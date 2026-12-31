@@ -45,7 +45,7 @@ const bid = verifySignedBid(providerRing, bidJson, Date.now());
 
 `verifyReceiptBundle` verifies the three detached envelopes, `buyer`/`provider` `core_sha256` binding, split/display/total/buyer-debit arithmetic, `total <= authorized`, and role isolation. Key validity windows (`not_before_ms`, `not_after_ms`, `revoked_at_ms`, `compromised_at_ms`, `status == "compromised"`) and key purposes are enforced by `KeyRing`.
 
-All verifier failures are `MalibuError` instances with a machine-readable `code` (`base64url`, `json`, `utf8`, `not_object`, `forbidden_exchange_sig`, `non_canonical_jcs`, `unsafe_number`, `schema_mismatch`, `invalid_envelope`, `unknown_key`, `key_not_usable`, `invalid_key`, `bad_signature`, `invalid_payload`, `missing_provider_envelope`, `core_sha256_mismatch`, `arithmetic_check`, `role_isolation`, `invalid_bid`, `http`, `api`).
+All verifier failures are `MalibuError` instances with a machine-readable `code` (`base64url`, `json`, `utf8`, `not_object`, `forbidden_exchange_sig`, `non_canonical_jcs`, `unsafe_number`, `schema_mismatch`, `invalid_envelope`, `unknown_key`, `key_not_usable`, `invalid_key`, `bad_signature`, `invalid_payload`, `missing_provider_envelope`, `core_sha256_mismatch`, `arithmetic_check`, `role_isolation`, `invalid_bid`, `http`, `timeout`, `aborted`, `api`).
 
 ## Client
 
@@ -54,6 +54,7 @@ const client = new MalibuClient({
   apiKey: "<YOUR_MALIBU_API_KEY>", // optional; or read process.env.MALIBU_API_KEY
   baseUrl: "https://exchange.malibu.tech", // default
   defaultOptions: { freeOnly: true }, // overridable per call
+  timeoutMs: 60_000, // default; null disables it
 });
 
 const markets = await client.markets();
@@ -73,7 +74,22 @@ Per-call `RequestOptions`: `pinOffer` (`X-CE-Pin-Offer`), `freeOnly` (`X-CE-Free
 
 `meta` exposes `X-CE-Job-Id`, `X-CE-Buyer-Limit-Nanos`, `X-CE-Effective-Max-Tokens`, `X-CE-Remaining-Balance-Nanos` and `X-CE-Ignored-Fields`. Non-2xx responses throw `ApiError` (`status`, `apiCode`, `body`).
 
-Pass a custom `fetch` implementation in `ClientOptions.fetch` for proxies, retries or tests; it only needs `{ ok, status, headers.get, text, body }`.
+Every request method also takes `timeoutMs` and `signal` per call (`CallOptions`):
+
+```ts
+await client.markets({ timeoutMs: 5_000 });
+await client.chatCompletion(request, { timeoutMs: null }); // no limit
+
+const controller = new AbortController();
+const { events: cancellable } = await client.chatCompletionStream(request, { signal: controller.signal });
+controller.abort(); // the next read from `cancellable` throws AbortError
+```
+
+- `timeoutMs` covers the whole call, including the response body. Raise it for non-streaming completions that take longer than 60 seconds. A stream has no total limit: `timeoutMs` limits the wait for the response headers and then for each chunk. If you don't read `events`, abort the call's `signal` to close the connection.
+- A timeout throws `TimeoutError` (code `timeout`). An aborted signal throws `AbortError` (code `aborted`, with `signal.reason` as `cause`). Both extend `MalibuError`. The exchange may still process a request that timed out or was aborted.
+- An invalid `timeoutMs` throws `RangeError`.
+
+Pass a custom `fetch` implementation in `ClientOptions.fetch` for proxies, retries or tests; it only needs to return `{ ok, status, headers.get, text, body }`. Forward `init.signal` so that a timeout or abort also cancels the underlying request. `timeoutMs` covers the whole `fetch` call, including any retries inside it.
 
 ## Notes
 
