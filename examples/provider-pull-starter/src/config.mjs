@@ -54,6 +54,49 @@ function rejectUnknownKeys(obj, allowed, path) {
   }
 }
 
+function requireHttpUrl(obj, key, path) {
+  const value = requireString(obj, key, path);
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(value);
+  } catch {
+    fail(`${path}.${key}`, "must be a valid URL");
+  }
+  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+    fail(`${path}.${key}`, "must use http or https");
+  }
+  return parsedUrl;
+}
+
+function validateBackend(backend, path) {
+  rejectUnknownKeys(
+    backend,
+    new Set(["engine", "base_url", "api_key_env", "health_path", "require_cache_report"]),
+    path,
+  );
+  if (!["vllm", "sglang", "openai"].includes(backend.engine)) {
+    fail(`${path}.engine`, "must be vllm, sglang or openai");
+  }
+  const url = requireHttpUrl(backend, "base_url", path);
+  // fetch() quotes a URL with credentials in its error, which would log the password.
+  if (url.username || url.password || /[?#\s]/.test(backend.base_url)) {
+    fail(`${path}.base_url`, "must not contain credentials, a query, a fragment or whitespace");
+  }
+  if (/\/v1\/*$/.test(url.pathname)) {
+    fail(`${path}.base_url`, "must be the server root, without /v1");
+  }
+  // The value is not quoted: it may be a key pasted in place of the variable name.
+  if (backend.api_key_env !== undefined && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(backend.api_key_env)) {
+    fail(`${path}.api_key_env`, "must be the name of an environment variable");
+  }
+  if (backend.health_path !== undefined && !/^\/[^?#\s]*$/.test(backend.health_path)) {
+    fail(`${path}.health_path`, 'must start with "/" and not contain a query, a fragment or whitespace');
+  }
+  if (backend.require_cache_report !== undefined) {
+    requireBool(backend, "require_cache_report", path);
+  }
+}
+
 function validatePricingFloors(floors, path) {
   rejectUnknownKeys(floors, new Set(["min_input", "min_cache_read", "min_output"]), path);
   requireUint(floors, "min_input", path);
@@ -116,6 +159,7 @@ function validateOffer(offer, index) {
       "service_class",
       "capacity",
       "promo",
+      "backend",
     ]),
     path,
   );
@@ -174,6 +218,9 @@ function validateOffer(offer, index) {
   if (offer.promo !== undefined) {
     validatePromo(offer.promo, `${path}.promo`);
   }
+  if (offer.backend !== undefined) {
+    validateBackend(requireObject(offer, "backend", path), `${path}.backend`);
+  }
 }
 
 /** Validate a parsed config object; throws a descriptive Error on failure. */
@@ -200,16 +247,7 @@ export function validateConfig(config) {
 
   const exchange = requireObject(config, "exchange", "");
   rejectUnknownKeys(exchange, new Set(["base_url", "refresh_token_env"]), "exchange");
-  const baseUrl = requireString(exchange, "base_url", "exchange");
-  let parsedUrl;
-  try {
-    parsedUrl = new URL(baseUrl);
-  } catch {
-    fail("exchange.base_url", "must be a valid URL");
-  }
-  if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-    fail("exchange.base_url", "must use http or https");
-  }
+  requireHttpUrl(exchange, "base_url", "exchange");
   if (exchange.refresh_token_env !== undefined) {
     requireString(exchange, "refresh_token_env", "exchange");
   }
@@ -272,6 +310,16 @@ export function validateConfig(config) {
     seenIds.add(offer.offer_id);
   });
   return config;
+}
+
+/** Read a bearer token from the environment. The error holds only `label`, never the value. */
+export function readTokenEnv(name, label, env = process.env) {
+  const token = env[name]?.trim() ?? "";
+  // fetch() quotes a malformed header value in its error, which would log the token.
+  if (!/^[\x21-\x7e]+$/.test(token)) {
+    throw new Error(`${label} must hold a single-line token`);
+  }
+  return token;
 }
 
 /** Load and validate a config file. */
