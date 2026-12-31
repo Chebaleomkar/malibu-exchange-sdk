@@ -1073,6 +1073,221 @@ test("a second signal skips the drain wait", signalTest, async (t) => {
   assert.deepEqual(readBids(proc.manifestPath), []);
 });
 
+/** Offer "night" and offer "plain", priced at an injected UTC time of day on 2026-01-15. */
+async function startScheduledOffers(t, { offerHours, providerHours } = {}) {
+  const mock = await startMockExchange();
+  t.after(() => mock.close());
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { keyPath } = writeTestKey(dir);
+  const manifestPath = path.join(dir, "offers.json");
+  const night = makeOfferConfig({ offer_id: "myorg:night" });
+  if (offerHours) night.active_hours_utc = offerHours;
+  const config = makeConfig(mock.baseUrl, keyPath, manifestPath, {
+    offers: [night, makeOfferConfig({ offer_id: "myorg:plain" })],
+  });
+  if (providerHours) config.provider.active_hours_utc = providerHours;
+  validateConfig(config);
+  const input = { config, signingKeyPath: keyPath, manifestPath, state: createPricingState() };
+  let nowMs;
+  const priceAt = async (time, overrides) => {
+    nowMs = Date.parse(`2026-01-15T${time}Z`);
+    const result = await priceOnce({ ...input, now: () => nowMs, ...overrides });
+    assert.deepEqual(result.paused.map((offer) => offer.offer_id), ["myorg:night", "myorg:plain"].filter(
+      (id) => !readBids(manifestPath).some((bid) => bid.offer_id === id),
+    ));
+    return { result, published: readBids(manifestPath).map((bid) => bid.offer_id.slice("myorg:".length)) };
+  };
+  return { config, mock, manifestPath, priceAt };
+}
+
+for (const { name, hours, open, closed } of [
+  {
+    name: "a daytime window",
+    hours: ["09:30-17:00"],
+    open: ["09:30:00.000", "16:59:59.999"],
+    closed: ["09:29:59.999", "17:00:00.000", "00:00:00.000"],
+  },
+  {
+    name: "a window across midnight",
+    hours: ["22:00-06:00"],
+    open: ["22:00:00.000", "23:59:59.999", "00:00:00.000", "05:59:59.999"],
+    closed: ["21:59:59.999", "06:00:00.000", "12:00:00.000"],
+  },
+  {
+    name: "several windows",
+    hours: ["01:00-02:00", "20:00-24:00"],
+    open: ["01:30:00.000", "20:00:00.000", "23:59:59.999"],
+    closed: ["00:00:00.000", "02:00:00.000", "19:59:59.999"],
+  },
+]) {
+  test(`active_hours_utc publishes an offer only inside ${name}`, async (t) => {
+    const { priceAt } = await startScheduledOffers(t, { offerHours: hours });
+    for (const time of open) assert.deepEqual((await priceAt(time)).published, ["night", "plain"], time);
+    for (const time of closed) {
+      const { result, published } = await priceAt(time);
+      assert.deepEqual(published, ["plain"], time);
+      assert.deepEqual(result.paused, [
+        { offer_id: "myorg:night", reason: `outside active_hours_utc (${hours.join(", ")})` },
+      ]);
+    }
+  });
+}
+
+test("an offer's active_hours_utc replaces the provider's", async (t) => {
+  const { priceAt } = await startScheduledOffers(t, {
+    providerHours: ["08:00-12:00"],
+    offerHours: ["11:00-20:00"],
+  });
+  assert.deepEqual((await priceAt("09:00:00")).published, ["plain"]);
+  assert.deepEqual((await priceAt("11:30:00")).published, ["night", "plain"]);
+  assert.deepEqual((await priceAt("15:00:00")).published, ["night"]);
+  assert.deepEqual((await priceAt("21:00:00")).published, []);
+});
+
+test("00:00-24:00 keeps one offer up all day under a provider schedule", async (t) => {
+  const { priceAt } = await startScheduledOffers(t, {
+    providerHours: ["08:00-12:00"],
+    offerHours: ["00:00-24:00"],
+  });
+  for (const time of ["00:00:00", "13:00:00", "23:59:59"]) {
+    assert.deepEqual((await priceAt(time)).published, ["night"]);
+  }
+});
+
+test("a scheduled offer returns with a higher revision and an unchanged bid format", async (t) => {
+  const { manifestPath, mock, priceAt } = await startScheduledOffers(t, { providerHours: ["22:00-06:00"] });
+  await priceAt("05:59:00");
+  const [before] = readBids(manifestPath);
+  assert.ok(!("active_hours_utc" in before));
+  mock.requests.length = 0;
+  await priceAt("06:00:00");
+  assert.deepEqual(readBids(manifestPath), []);
+  assert.ok(mock.requests.every((request) => request.path !== "/v1/exchange/offers"));
+  await priceAt("22:00:00");
+  const [after] = readBids(manifestPath);
+  assert.equal(after.seq_epoch, before.seq_epoch);
+  assert.ok(after.revision > before.revision);
+  assert.deepEqual(after.pricing, before.pricing);
+});
+
+/** A fetch that answers 500 for every URL containing `part`. */
+const failingFetch = (part) => async (url, init) =>
+  url.includes(part) ? new Response("{}", { status: 500 }) : fetch(url, init);
+
+for (const { name, part } of [
+  { name: "the exchange is down", part: "/v1/exchange/" },
+  { name: "only another model's offers fail", part: "model=model-b" },
+]) {
+  test(`an offer is withdrawn at the end of its hours when ${name}`, async (t) => {
+    const { config, manifestPath, priceAt } = await startScheduledOffers(t, { offerHours: ["22:00-06:00"] });
+    config.offers[1].model_id = "model-b";
+    await priceAt("05:59:00");
+    const before = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    config.provider.seq_epoch = before.seq_epoch + 1;
+    await assert.rejects(priceAt("06:00:00", { fetchImpl: failingFetch(part) }), /HTTP 500/);
+    const kept = { seq_epoch: before.seq_epoch, bids: [before.bids[1]] };
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), `${JSON.stringify(kept, null, 2)}\n`);
+  });
+}
+
+test("a failed iteration leaves the manifest alone when no published offer has closed", async (t) => {
+  const { config, manifestPath, priceAt } = await startScheduledOffers(t, { offerHours: ["22:00-06:00"] });
+  const down = { fetchImpl: failingFetch("/v1/exchange/") };
+  await assert.rejects(priceAt("12:00:00", down));
+  assert.ok(!fs.existsSync(manifestPath), "nothing to withdraw from");
+  const unchangedAfterFailureAt = async (time) => {
+    const before = fs.statSync(manifestPath, { bigint: true });
+    await assert.rejects(priceAt(time, down));
+    const after = fs.statSync(manifestPath, { bigint: true });
+    assert.deepEqual([after.ino, after.mtimeNs], [before.ino, before.mtimeNs], time);
+  };
+  await priceAt("05:58:00");
+  await unchangedAfterFailureAt("05:59:00");
+  await priceAt("06:00:00");
+  await unchangedAfterFailureAt("06:01:00");
+  delete config.offers[0].active_hours_utc;
+  await priceAt("06:02:00");
+  await unchangedAfterFailureAt("06:03:00");
+});
+
+test("a damaged manifest does not stop a scheduled offer from being repriced", async (t) => {
+  const { manifestPath, priceAt } = await startScheduledOffers(t, { offerHours: ["22:00-06:00"] });
+  for (const damaged of ["", "{", "null", "{}", '{"seq_epoch":1,"bids":[null]}']) {
+    fs.writeFileSync(manifestPath, damaged);
+    assert.deepEqual((await priceAt("12:00:00")).published, ["plain"], damaged);
+  }
+});
+
+test("active_hours_utc is validated on the provider and on offers", () => {
+  const configWith = (hours, level) => {
+    const config = makeConfig("http://127.0.0.1:1", "key.pem", "offers.json");
+    (level === "provider" ? config.provider : config.offers[0]).active_hours_utc = hours;
+    return () => validateConfig(config);
+  };
+  for (const level of ["provider", "offers[0]"]) {
+    for (const hours of [["00:00-24:00"], ["22:00-06:00"], ["23:59-00:00", "12:00-12:01"]]) {
+      assert.doesNotThrow(configWith(hours, level));
+    }
+    for (const hours of [
+      null,
+      "09:00-17:00",
+      [],
+      [9],
+      [["09:00-17:00"]],
+      ["9:00-17:00"],
+      ["09:00"],
+      ["09:60-17:00"],
+      ["24:00-06:00"],
+      ["09:00-24:01"],
+      ["09:00-17:00Z"],
+      ["09:00-17:00\n"],
+      ["09:00-09:00"],
+      ["09:00-17:00", "bad"],
+    ]) {
+      assert.throws(configWith(hours, level), (error) => error.message.includes(`${level}.active_hours_utc`));
+    }
+  }
+});
+
+test("price --once prints why an offer is out of the manifest", async (t) => {
+  const { config } = await startScheduledOffers(t);
+  // A one-minute window half a day away, so that the real clock is always outside it.
+  const start = new Date(Date.now() + 12 * 3600 * 1000);
+  const hhmm = (date) => date.toISOString().slice(11, 16);
+  const hours = `${hhmm(start)}-${hhmm(new Date(start.getTime() + 60000))}`;
+  config.offers[0].active_hours_utc = [hours];
+  const configPath = path.join(path.dirname(config.provider.manifest_path), "config.json");
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  const result = await main(["price", "--once", "--config", configPath]);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.ok(result.stdout.includes(`- myorg:night paused: outside active_hours_utc (${hours})\n`));
+  assert.match(result.stdout, /^- myorg:plain revision=/m);
+});
+
+test("deploy templates run as non-root, set the engine flags and keep the signing key from serve", () => {
+  const read = (name) => fs.readFileSync(path.resolve(here, "../deploy", name), "utf8").replaceAll("\r\n", "\n");
+  assert.match(read("Dockerfile"), /^USER node$/m);
+  const flags = {
+    vllm: ["--enable-prefix-caching", "--enable-prompt-tokens-details", "--enable-auto-tool-choice", "--tool-call-parser"],
+    sglang: ["--enable-cache-report", "--tool-call-parser"],
+    openai: [],
+  };
+  for (const [engine, required] of Object.entries(flags)) {
+    const compose = read(`docker-compose.${engine}.yml`);
+    for (const flag of required) assert.match(compose, new RegExp(`^ +- ${flag}\\b`, "m"), `${engine}: ${flag}`);
+    const mounts = (service) =>
+      [...compose.match(new RegExp(`^  ${service}:\n(?:    .*\n)+`, "m"))[0].matchAll(/^ +- (\S+:\/app\/\S+)$/gm)].map(
+        (mount) => mount[1],
+      );
+    const secret = (name) => `../.secrets/${name}:/app/.secrets/${name}:ro`;
+    const config = "../config.json:/app/config.json:ro";
+    assert.deepEqual(mounts("serve"), [config, secret("tls-cert.pem"), secret("tls-key.pem"), "manifest:/app/data:ro"]);
+    assert.deepEqual(mounts("price"), [config, secret("provider-signing-key.pem"), "manifest:/app/data"]);
+    assert.equal(compose.match(/\.secrets/g).length, 6, "no other service or shared block may mount .secrets");
+  }
+});
+
 test("verify-vectors CLI verifies the golden vectors", async () => {
   const result = await main(["verify-vectors"]);
   assert.equal(result.exitCode, 0, result.stderr);
