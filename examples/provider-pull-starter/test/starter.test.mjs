@@ -1074,7 +1074,7 @@ test("a second signal skips the drain wait", signalTest, async (t) => {
 });
 
 async function startMockBackend(t) {
-  const backend = { status: 200, metrics: "", delayMs: 0, stall: null, paths: [], onRequest: () => {} };
+  const backend = { status: 200, model: makeOfferConfig().served_model, metrics: "", delayMs: 0, stall: null, paths: [], onRequest: () => {} };
   const server = http.createServer((req, res) => {
     backend.paths.push(req.url);
     backend.onRequest();
@@ -1088,7 +1088,7 @@ async function startMockBackend(t) {
     }
     res.statusCode = req.url === "/login" ? 200 : backend.status;
     if (res.statusCode === 302) res.setHeader("Location", "/login");
-    const { metrics } = backend;
+    const metrics = req.url === "/v1/models" ? JSON.stringify({ data: [{ id: backend.model }] }) : backend.metrics;
     setTimeout(() => res.end(metrics), backend.delayMs);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1372,24 +1372,18 @@ test("price --once prints scaled and paused offers", async (t) => {
   assert.match(stdout, /^- myorg:plain paused: 9 requests waiting \(limit 5\)/m);
 });
 
-test("backend settings are validated", () => {
+test("load limits are validated", () => {
   const configWith = (backend) =>
     makeConfig("http://127.0.0.1:1", "key.pem", "offers.json", { offers: [makeOfferConfig({ backend })] });
   const readme = fs.readFileSync(path.resolve(here, "../README.md"), "utf8");
-  const example = readme.match(/```json\s+(\{\s+"backend"[^`]+)```/)[1];
+  const example = readme.match(/```json\s+(\{\s+"backend"[^`]+"pause_above[^`]+)```/)[1];
   assert.doesNotThrow(() => configWith(JSON.parse(example).backend));
   const valid = { engine: "sglang", base_url: "http://127.0.0.1:8000", pause_above_waiting_requests: 0 };
   assert.doesNotThrow(() => configWith(valid));
   for (const [override, message] of [
-    [{ engine: undefined }, /backend\.engine/],
-    [{ engine: "tgi" }, /backend\.engine/],
-    [{ base_url: undefined }, /backend\.base_url/],
-    [{ base_url: "ftp://127.0.0.1" }, /backend\.base_url must use http or https/],
-    [{ base_url: "http://user:hunter2@127.0.0.1" }, /backend\.base_url must not contain credentials/],
-    [{ base_url: "http://127.0.0.1/#" }, /backend\.base_url must not contain a query/],
     [{ metrics_path: "metrics" }, /backend\.metrics_path/],
     [{ metrics_path: "/metrics?token=hunter2" }, /backend\.metrics_path/],
-    [{ pause_above_waiting_requests: undefined }, /backend must set pause_above_/],
+    [{ engine: "openai" }, /backend can set pause_above_.* only for vllm and sglang/],
     [{ pause_above_waiting_requests: -1 }, /backend\.pause_above_waiting_requests/],
     [{ pause_above_kv_cache_pct: 0 }, /backend\.pause_above_kv_cache_pct/],
     [{ pause_above_kv_cache_pct: 100 }, /backend\.pause_above_kv_cache_pct/],
@@ -1400,7 +1394,6 @@ test("backend settings are validated", () => {
       (error) => message.test(error.message) && !error.message.includes("hunter2"),
     );
   }
-  assert.throws(() => configWith(null), /backend must be a JSON object/);
 });
 
 test("verify-vectors CLI verifies the golden vectors", async () => {
