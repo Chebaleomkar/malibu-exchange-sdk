@@ -20,10 +20,13 @@ src/keys.mjs                 Ed25519 key generation / loading
 src/jcs.mjs                  Strict base64url + canonical JCS serialization
 src/bid.mjs                  ce-bid/v1 validation, signing, offline verification
 src/pricing.mjs              Floor-safe quote math + auto-pricing loop + atomic manifest writer
+src/backend-health.mjs       Backend preflight and health gate (withdraws and restores offers)
+src/refresh.mjs              Rate-limited exchange refresh (pull/refresh)
 src/drain.mjs                Withdraw all offers on shutdown (empty manifest + optional refresh)
 src/manifest-server.mjs      Minimal HTTPS/HTTP manifest server (/offers.json, /healthz)
 src/cli.mjs                  generate-key, serve, price, verify-bid, verify-vectors
 test/starter.test.mjs        Offline tests (vectors, JCS, signing, pricing, server, CLI)
+test/backend-health.test.mjs Offline tests (backend preflight, health gate, refresh limit)
 ```
 
 Secrets and runtime output are git-ignored (`.secrets/`, `data/`, `*.pem`, `*.key`).
@@ -136,7 +139,43 @@ Each iteration (`poll_interval_ms`, default 30s) runs the steps below. An exchan
 6. The quote is signed as a `ce-bid/v1` with `publisher_mode: "pull"`, a per-process random `session_nonce`, `seq_epoch` from config, a per-offer `revision` taken from the clock in microseconds (so it keeps increasing across restarts; the exchange rejects a lower revision for the same `seq_epoch`; keep the host clock NTP-synced and no more than 60 s ahead), `issued_at_ms = now`, `valid_for_ms` from config (5s–3600s) and the configured offer metadata.
 7. Every signed bid is self-verified, then `{ "seq_epoch": <provider.seq_epoch>, "bids": [...] }` is written atomically (temp file + rename) to `provider.manifest_path`.
 
-The loop does not need API keys: standing-demand, offers, keys and vectors are public. Only the optional shutdown refresh below uses a provider token.
+The loop does not need API keys: standing-demand, offers, keys and vectors are public. Only the optional exchange refresh and backend checks below use credentials.
+
+### Withdraw offers while their backend is down
+
+Add a `backend` section to an offer, and `price` publishes that offer only while your inference server passes its checks:
+
+```json
+{
+  "backend": {
+    "engine": "vllm",
+    "base_url": "https://backend.example.invalid",
+    "api_key_env": "BACKEND_API_KEY",
+    "require_cache_report": true
+  }
+}
+```
+
+| Check | Runs | Passes when |
+| --- | --- | --- |
+| Health | every `poll_interval_ms` | `GET <base_url><health_path>` answers 2xx within 10 s. A redirect fails. |
+| Model | every `poll_interval_ms` | `GET <base_url>/v1/models` lists the offer's `served_model`, within 10 s. |
+| Cache report (`require_cache_report: true`) | see below | The `cache.report` check of [`malibu-probe`](../../tools/malibu-probe/README.md) passes, with 30 s per completion. |
+
+- **Start**: an offer stays out of the manifest until its first checks pass. Other offers are published at once.
+- **Outage**: the first failed check removes the offer from the manifest immediately, even while exchange requests are failing. The other bids stay as signed.
+- **Recovery**: the first passed check triggers a pricing iteration, which publishes the offer with a new bid and a higher `revision`. `seq_epoch` does not change.
+- A slow or hung backend does not delay the other offers. The exception is `--once`: it waits for all checks, up to about 3 minutes with a hung cache-report check, then publishes the offers that passed.
+- `price` prints the reason for each pause: `- myorg:model-a-spot paused: GET /health returned HTTP 503`.
+- Offers with the same `backend` section and `served_model` share their checks.
+
+**The cache-report check sends real completions, which a hosted backend may bill.** One check is up to five requests of about 130 prompt tokens and at most 8 output tokens. It runs at start, after an outage and once an hour, but never within 5 minutes of the previous check by the same process. An offer that recovers sooner returns on the previous result. The result of a check that an outage interrupts does not count: the offer stays out until a later check passes. After a failed check, the next one runs 5 minutes later. If a check fails for a published offer, it is repeated once before the offer is withdrawn. Every start of `price`, also with `--once`, runs it again, so avoid a frequent cron job or a fast restart loop.
+
+The checks use `tools/malibu-probe` from this repository. If you copy the starter elsewhere and use `backend`, keep the relative path `../../tools/malibu-probe`.
+
+### Exchange refresh
+
+The exchange polls the manifest about every 30 seconds. To ask for an immediate poll when an offer is withdrawn or restored, and on shutdown, set `exchange.refresh_token_env` to the **name** of an environment variable that holds your provider token. `price` then calls `POST /v1/control/providers/pull/refresh`, at most once per 10 s. Changes inside that window share one call at the end of it. If a call fails, the scheduled poll still picks up the manifest. `price --once` sends no refresh.
 
 ### Graceful shutdown
 
@@ -144,7 +183,7 @@ On `SIGTERM` or `SIGINT`, `price` stops quoting and atomically publishes `{ "seq
 
 - **Keep `serve` and the inference backend running until `price` exits.** The exchange has to fetch the empty manifest, and it can still route requests until it does.
 - The default wait of 40 s covers one scheduled exchange poll (30 s ± 20%). Give the supervisor longer than that: Docker kills a container after 10 s by default, so set `stop_grace_period: 60s` in Compose or use `docker stop -t 60`.
-- To ask for an immediate poll, set `exchange.refresh_token_env` to the **name** of an environment variable that holds your provider token. `price` then calls `POST /v1/control/providers/pull/refresh` once, with a 10 s timeout that can outlast a shorter `drain_wait_ms`. If that call fails, the scheduled poll still picks up the empty manifest.
+- With `exchange.refresh_token_env` set, `price` also requests an [exchange refresh](#exchange-refresh). The rate limit and the 10 s timeout of that call can outlast a shorter `drain_wait_ms`.
 - `--once` does not drain. On Windows only Ctrl+C triggers the drain, because Windows does not deliver `SIGTERM`.
 
 ## Configuration reference (`config.example.json`)
@@ -160,7 +199,7 @@ The template contains **placeholder values only** — no real keys, no real endp
 | | `manifest_path` | Where the pricing loop writes `offers.json` (relative to `config.json` or absolute). |
 | | `seq_epoch` | Session epoch, `>= 1` (default `1`). Raise it by exactly 1 when you need to reset revisions. |
 | `exchange` | `base_url` | Exchange API root; replace the placeholder with the real exchange URL. |
-| | `refresh_token_env` (optional) | Name of the environment variable holding the provider token for the shutdown refresh. `price` refuses to start if it is named but unset or malformed. |
+| | `refresh_token_env` (optional) | Name of the environment variable holding the provider token for the [exchange refresh](#exchange-refresh). `price` refuses to start if it is named but unset or malformed. |
 | `server` | `host`, `port` | Listen address of `serve`. |
 | | `tls.cert_path`, `tls.key_path` | PEM certificate + key for HTTPS (required unless `allow_insecure_http: true`). |
 | | `allow_insecure_http` | Local testing only; `false` in the template. |
@@ -173,6 +212,12 @@ The template contains **placeholder values only** — no real keys, no real endp
 | | `fixed_fee_nanos`, `upstream_fee_bps_included` | Pricing fields copied into the bid. |
 | | `media_token_cost`, `length_band`, `supported_features`, `reasoning_efforts`, `service_class`, `capacity` | BidV1 capability fields. |
 | | `promo` (optional) | `null` (default) or provider promo terms. |
+| | `backend` (optional) | Inference server that must be healthy for this offer to be published. Not part of the signed bid. |
+| | `backend.engine` | `vllm`, `sglang` or `openai` (any OpenAI-compatible server). |
+| | `backend.base_url` | Server root, without `/v1` and without credentials. |
+| | `backend.api_key_env` (optional) | Name of the environment variable holding the backend API key, sent as a bearer token. Use `https` unless the backend is on a private network. `price` refuses to start if it is named but unset or malformed. |
+| | `backend.health_path` (optional) | Health endpoint. Default `/health` for `vllm` and `sglang`; `openai` has none and relies on the model check. |
+| | `backend.require_cache_report` (optional) | Also require the cache-report check (default `false`). |
 
 Relative paths in `config.json` resolve relative to the config file directory.
 
@@ -212,6 +257,8 @@ All tests are offline (local mock exchange, zero live API calls):
 - `computeQuote` floor invariants (competitor undercut, demand ceiling cap, impossible ceiling stays at floors, free competitor never drives below floors);
 - `priceOnce` signed manifest output, own-offer exclusion, atomic updates, revision/session-nonce continuity, floor clamping when the market drops below floors;
 - graceful shutdown: empty manifest even when stopped mid-request, refresh ordering, rejected refresh, drain wait, closed stdout, second signal (signal tests are skipped on Windows);
+- backend health gate: failed preflight, outage and recovery, failing exchange, hung backend, cache-report schedule, leftover manifest, key redaction, prompt stop;
+- exchange refresh: rate limit, trailing call, rejected call;
 - `price --once` and `verify-bid` and `verify-vectors` CLI flows and generated-key checks;
 - manifest server `503` before first manifest, `200` with fresh valid signed offers, `/healthz`, `404`/`405`, and TLS-required failures;
 - `config.example.json` placeholder-only checks.

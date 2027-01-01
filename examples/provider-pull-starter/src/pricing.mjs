@@ -10,7 +10,7 @@ import { loadSigningKey, publicKeyB64FromPrivateKey } from "./keys.mjs";
 const REQUEST_TIMEOUT_MS = 10000;
 
 /** fetch with a deadline that covers the headers and the body, on top of any caller signal. */
-function fetchWithTimeout(timeoutMs) {
+export function fetchWithTimeout(timeoutMs) {
   return (url, init) => {
     const deadline = AbortSignal.timeout(timeoutMs);
     // Older Node 20 and 22 releases can garbage-collect a timeout signal that only
@@ -158,6 +158,7 @@ function demandCeilingFor(targets, modelId) {
  * One pricing iteration: poll standing-demand and live offers for each
  * configured model, compute floor-safe quotes, sign ce-bid/v1 bids and
  * atomically write the manifest file. Returns a summary of the quotes.
+ * `publish` can replace the manifest write; it returns the offers it left out.
  */
 export async function priceOnce(input) {
   const {
@@ -169,6 +170,10 @@ export async function priceOnce(input) {
     fetchImpl = globalThis.fetch && fetchWithTimeout(requestTimeoutMs),
     now = () => Date.now(),
     signal,
+    publish = (bids) => {
+      writeManifest(manifestPath, config.provider.seq_epoch ?? 1, bids);
+      return [];
+    },
   } = input;
   if (typeof fetchImpl !== "function") {
     throw new Error("fetch is not available; Node.js 20+ is required");
@@ -312,13 +317,16 @@ export async function priceOnce(input) {
     });
   }
 
-  writeManifest(manifestPath, config.provider.seq_epoch ?? 1, signedBids);
+  const paused = publish(signedBids);
+  const pausedIds = new Set(paused.map((offer) => offer.offer_id));
+  const offers = summary.filter((offer) => !pausedIds.has(offer.offer_id));
 
   return {
     issued_at_ms: issuedAtMs,
     manifest_path: manifestPath,
-    offer_count: signedBids.length,
-    offers: summary,
+    offer_count: offers.length,
+    offers,
+    paused,
   };
 }
 

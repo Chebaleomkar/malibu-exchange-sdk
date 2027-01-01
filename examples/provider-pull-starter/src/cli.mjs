@@ -3,12 +3,14 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
+import { createBackendGate } from "./backend-health.mjs";
 import { parseManifest, verifySignedBid } from "./bid.mjs";
-import { loadConfig } from "./config.mjs";
+import { loadConfig, readTokenEnv } from "./config.mjs";
 import { drain } from "./drain.mjs";
 import { generateSigningKey, writeSigningKeyFile } from "./keys.mjs";
 import { startManifestServer } from "./manifest-server.mjs";
 import { runPricingLoop } from "./pricing.mjs";
+import { createRefresher } from "./refresh.mjs";
 
 export const VERSION = "0.1.0";
 
@@ -153,6 +155,9 @@ function formatSummary(result) {
       lines.push(`  note: ${note}`);
     }
   }
+  for (const { offer_id, reason } of result.paused) {
+    lines.push(`- ${offer_id} paused: ${reason}`);
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -170,23 +175,29 @@ async function runPrice(args) {
     throw new UsageError("--config is required");
   }
   const config = resolveConfigPaths(loadConfig(configPath), configPath);
-  const input = {
-    config,
-    signingKeyPath: config.provider.signing_key_path,
-    manifestPath: config.provider.manifest_path,
-  };
+  const manifestPath = config.provider.manifest_path;
+  const input = { config, signingKeyPath: config.provider.signing_key_path, manifestPath };
   if (values.once === true) {
+    const gate = await createBackendGate({ config, manifestPath, log: () => {} });
+    await gate.preflight();
+    input.publish = gate.publish;
     const result = await runPricingLoop(input, { once: true });
     return { exitCode: 0, stdout: formatSummary(result), stderr: "" };
   }
   const refreshTokenEnv = config.exchange.refresh_token_env;
-  const refreshToken = refreshTokenEnv && process.env[refreshTokenEnv]?.trim();
-  // fetch() quotes a malformed header value in its error, which would log the token.
-  if (refreshTokenEnv && !/^[\x21-\x7e]+$/.test(refreshToken ?? "")) {
-    throw new Error(
-      `environment variable ${refreshTokenEnv} (exchange.refresh_token_env) must hold a single-line token`,
-    );
-  }
+  const log = (line) => process.stdout.write(`${line}\n`);
+  const refresh =
+    refreshTokenEnv &&
+    createRefresher({
+      baseUrl: config.exchange.base_url,
+      token: readTokenEnv(
+        refreshTokenEnv,
+        `environment variable ${refreshTokenEnv} (exchange.refresh_token_env)`,
+      ),
+      log,
+    });
+  const gate = await createBackendGate({ config, manifestPath, refresh, log });
+  input.publish = gate.publish;
   const stop = new AbortController();
   const onSignal = () => {
     if (stop.signal.aborted) process.exit(1);
@@ -198,9 +209,11 @@ async function runPrice(args) {
   process.on("SIGTERM", onSignal);
   process.on("SIGINT", onSignal);
   const started = `Starting auto-pricing loop (every ${config.pricing_loop.poll_interval_ms} ms); writing ${config.provider.manifest_path}\n`;
+  const monitor = gate.watch(stop.signal);
   runPricingLoop(input, {
     once: false,
     signal: stop.signal,
+    sleep: (ms) => gate.sleep(ms, stop.signal),
     onIteration: (result) => {
       process.stdout.write(formatSummary(result));
     },
@@ -208,14 +221,8 @@ async function runPrice(args) {
       process.stderr.write(`pricing iteration failed: ${error instanceof Error ? error.message : String(error)}\n`);
     },
   })
-    .then(() =>
-      drain({
-        config,
-        manifestPath: input.manifestPath,
-        refreshToken,
-        log: (line) => process.stdout.write(`${line}\n`),
-      }),
-    )
+    .then(() => monitor)
+    .then(() => drain({ config, manifestPath, refresh, log }))
     .catch((error) => {
       process.stderr.write(`pricing loop stopped: ${error instanceof Error ? error.message : String(error)}\n`);
       process.exitCode = 1;

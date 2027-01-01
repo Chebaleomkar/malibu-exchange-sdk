@@ -54,7 +54,7 @@ function authHeaders(apiKey, extra = {}) {
   return {
     Accept: "application/json",
     "Content-Type": "application/json",
-    Authorization: `Bearer ${apiKey}`,
+    ...(apiKey && { Authorization: `Bearer ${apiKey}` }),
     ...extra,
   };
 }
@@ -95,13 +95,14 @@ async function guarded(name, timeoutMs, fn) {
   }
 }
 
-async function checkModels(ctx) {
+export async function checkModels(ctx) {
   return guarded("models", ctx.timeoutMs, async () => {
     const response = await requestJson({
       url: `${ctx.rootUrl}/models`,
       method: "GET",
       headers: authHeaders(ctx.apiKey),
       timeoutMs: ctx.timeoutMs,
+      signal: ctx.signal,
     });
     if (!response.ok) {
       return fail("models", httpFailure(response));
@@ -514,7 +515,7 @@ export function extractCachedTokens(usage) {
   return { present: false };
 }
 
-async function checkCacheReport(ctx) {
+export async function checkCacheReport(ctx) {
   const name = "cache.report";
   return guarded(name, ctx.timeoutMs, async () => {
     const saltA = crypto.randomBytes(32).toString("base64url");
@@ -528,6 +529,7 @@ async function checkCacheReport(ctx) {
         method: "POST",
         headers: authHeaders(ctx.apiKey),
         timeoutMs: ctx.timeoutMs,
+        signal: ctx.signal,
         body: {
           model: ctx.model,
           messages: [{ role: "user", content: CACHE_PROBE_PROMPT }],
