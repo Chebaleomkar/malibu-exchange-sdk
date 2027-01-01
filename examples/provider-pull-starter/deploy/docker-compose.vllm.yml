@@ -61,8 +61,11 @@ services:
       - ../config.json:/app/config.json:ro
       - ../.secrets/provider-signing-key.pem:/app/.secrets/provider-signing-key.pem:ro
       - manifest:/app/data
+      # Used by the optional backend checks.
+      - ../../../tools/malibu-probe:/tools/malibu-probe:ro
     environment:
       MALIBU_PROVIDER_TOKEN: ${MALIBU_PROVIDER_TOKEN:-}
+      ENGINE_API_KEY: ${ENGINE_API_KEY:-}
     stop_grace_period: 60s
     depends_on:
       serve:

@@ -249,7 +249,17 @@ export function validateConfig(config) {
   const provider = requireObject(config, "provider", "");
   rejectUnknownKeys(
     provider,
-    new Set(["provider_id", "slug", "kid", "signing_key_path", "manifest_path", "seq_epoch", "active_hours_utc"]),
+    new Set([
+      "provider_id",
+      "slug",
+      "kid",
+      "signing_key_path",
+      "manifest_path",
+      "seq_epoch",
+      "active_hours_utc",
+      "max_daily_requests",
+      "max_daily_tokens",
+    ]),
     "provider",
   );
   requireString(provider, "provider_id", "provider");
@@ -262,6 +272,9 @@ export function validateConfig(config) {
   }
   if (provider.active_hours_utc !== undefined) {
     validateActiveHours(provider.active_hours_utc, "provider.active_hours_utc");
+  }
+  for (const key of ["max_daily_requests", "max_daily_tokens"]) {
+    if (provider[key] !== undefined) requireUint(provider, key, "provider", { min: 1 });
   }
 
   const exchange = requireObject(config, "exchange", "");

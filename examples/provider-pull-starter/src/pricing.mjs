@@ -1,9 +1,10 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { writeFileAtomic } from "./atomic-file.mjs";
 import { BID_SCHEMA, parseManifest, signBid, verifySignedBid } from "./bid.mjs";
+import { dailyCapReason } from "./daily-cap.mjs";
 import { isPlainObject, isSafeUint } from "./jcs.mjs";
 import { loadSigningKey, publicKeyB64FromPrivateKey } from "./keys.mjs";
 import { isWithinHours } from "./schedule.mjs";
@@ -161,21 +162,21 @@ function closedHours(config, offer, nowMs) {
   return hours && !isWithinHours(hours, nowMs) ? hours : null;
 }
 
-/** Remove closed offers from the published manifest, so that an exchange outage cannot keep them up. */
-function withdrawClosedOffers(config, manifestPath, nowMs, publish) {
-  const closed = config.offers.filter((offer) => closedHours(config, offer, nowMs)).map((offer) => offer.offer_id);
-  if (closed.length === 0) return;
+/** Remove these bids from the published manifest now, so that a later failed request cannot keep them up. */
+function withdrawBids(config, manifestPath, isWithdrawn, publish) {
   let manifest;
   try {
     manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     parseManifest(manifest);
   } catch {
-    return; // Missing or unusable: nothing is on offer from it.
+    // Missing or unusable. The backend gate may still remember withdrawn bids, so clear those too.
+    publish([]);
+    return;
   }
-  const bids = manifest.bids.filter((bid) => !closed.includes(bid?.offer_id));
+  const bids = manifest.bids.filter((bid) => !isWithdrawn(bid));
   if (bids.length === manifest.bids.length) return;
   // Old bids keep the epoch they were signed for. Otherwise publish() has to know about the
-  // withdrawal, or the backend gate could write the closed offer back.
+  // withdrawal, or the backend gate could write these bids back.
   if (manifest.seq_epoch !== (config.provider.seq_epoch ?? 1)) writeManifest(manifestPath, manifest.seq_epoch, bids);
   else publish(bids);
 }
@@ -183,8 +184,8 @@ function withdrawClosedOffers(config, manifestPath, nowMs, publish) {
 /**
  * One pricing iteration: poll standing-demand and live offers for each
  * configured model, compute floor-safe quotes, sign ce-bid/v1 bids and
- * atomically write the manifest file. Offers outside their active hours are
- * left out. Returns a summary of the quotes.
+ * atomically write the manifest file. Offers outside their active hours or over
+ * the daily cap are left out. Returns a summary of the quotes.
  * `publish` can replace the manifest write; it returns the offers it left out.
  */
 export async function priceOnce(input) {
@@ -205,8 +206,18 @@ export async function priceOnce(input) {
   if (typeof fetchImpl !== "function") {
     throw new Error("fetch is not available; Node.js 20+ is required");
   }
-  withdrawClosedOffers(config, manifestPath, now(), publish);
+  const startedAtMs = now();
+  const closedNow = new Set(
+    config.offers.filter((offer) => closedHours(config, offer, startedAtMs)).map((offer) => offer.offer_id),
+  );
+  if (closedNow.size > 0) withdrawBids(config, manifestPath, (bid) => closedNow.has(bid?.offer_id), publish);
   const baseUrl = config.exchange.base_url.replace(/\/+$/, "");
+  let capReason = null;
+  if (config.provider.max_daily_requests !== undefined || config.provider.max_daily_tokens !== undefined) {
+    const stats = await getJson(fetchImpl, `${baseUrl}/v1/exchange/stats?window=all`, signal);
+    capReason = dailyCapReason({ config, stats, filePath: `${manifestPath}.daily-usage.json`, nowMs: now() });
+    if (capReason) withdrawBids(config, manifestPath, () => true, publish);
+  }
   const demandDoc = await getJson(fetchImpl, `${baseUrl}/v1/exchange/standing-demand`, signal);
   if (!isPlainObject(demandDoc) || !Array.isArray(demandDoc.targets)) {
     throw new Error("unexpected /v1/exchange/standing-demand response");
@@ -225,11 +236,9 @@ export async function priceOnce(input) {
 
   for (const offer of config.offers) {
     const hours = closedHours(config, offer, issuedAtMs);
-    if (hours) {
-      closed.push({
-        offer_id: offer.offer_id,
-        reason: `outside active_hours_utc (${hours.join(", ")})`,
-      });
+    const reason = hours ? `outside active_hours_utc (${hours.join(", ")})` : capReason;
+    if (reason) {
+      closed.push({ offer_id: offer.offer_id, reason });
       continue;
     }
     if (!offersCache.has(offer.model_id)) {
@@ -373,18 +382,9 @@ export async function priceOnce(input) {
 export function writeManifest(manifestPath, seqEpoch, bids) {
   // Exchange Pull manifest shape: {"seq_epoch": N, "bids": [...]} (unknown fields are rejected).
   const manifest = { seq_epoch: seqEpoch, bids };
-  const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
-  fs.mkdirSync(path.dirname(path.resolve(manifestPath)), { recursive: true });
-  const tempPath = `${manifestPath}.tmp-${process.pid}`;
-  fs.writeFileSync(tempPath, manifestJson, "utf8");
   try {
-    fs.renameSync(tempPath, manifestPath);
+    writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   } catch (error) {
-    try {
-      fs.unlinkSync(tempPath);
-    } catch {
-      // Ignore cleanup failure.
-    }
     throw new Error(`cannot write manifest ${manifestPath}: ${error.message}`);
   }
 }

@@ -23,6 +23,8 @@ src/pricing.mjs              Floor-safe quote math + auto-pricing loop + atomic 
 src/backend-health.mjs       Backend preflight and health gate (withdraws and restores offers)
 src/refresh.mjs              Rate-limited exchange refresh (pull/refresh)
 src/schedule.mjs             Active-hours windows (UTC)
+src/daily-cap.mjs            Daily request and token caps (UTC day)
+src/atomic-file.mjs          Atomic file replacement
 src/drain.mjs                Withdraw all offers on shutdown (empty manifest + optional refresh)
 src/manifest-server.mjs      Minimal HTTPS/HTTP manifest server (/offers.json, /healthz)
 src/cli.mjs                  generate-key, serve, price, verify-bid, verify-vectors
@@ -122,6 +124,8 @@ See [`spec/pull-manifest.md`](../../spec/pull-manifest.md) for the full `provide
 
 Each iteration (`poll_interval_ms`, default 30s) runs the steps below. An exchange request that takes longer than 10 s fails the iteration: the current manifest stays in place and the next iteration tries again.
 
+With a [daily cap](#daily-caps), the iteration first reads `GET /v1/exchange/stats?window=all` (public).
+
 1. `GET /v1/exchange/standing-demand` (public). Active targets for each configured `model_id` give a demand ceiling: the highest `max_blended_micro_usd_per_mtok` among active targets for that model (`active: false` disables ceilings).
 2. `GET /v1/exchange/offers?model=<model_id>` (public). Offers belonging to your own provider (`provider_slug == provider.slug` or any configured `offer_id`) are ignored; the remaining offers are competitors.
 3. For each configured offer, compute quotes per component (`input`, `cache_read`, `output`):
@@ -141,7 +145,7 @@ Each iteration (`poll_interval_ms`, default 30s) runs the steps below. An exchan
 6. The quote is signed as a `ce-bid/v1` with `publisher_mode: "pull"`, a per-process random `session_nonce`, `seq_epoch` from config, a per-offer `revision` taken from the clock in microseconds (so it keeps increasing across restarts; the exchange rejects a lower revision for the same `seq_epoch`; keep the host clock NTP-synced and no more than 60 s ahead), `issued_at_ms = now`, `valid_for_ms` from config (5s–3600s) and the configured offer metadata.
 7. Every signed bid is self-verified, then `{ "seq_epoch": <provider.seq_epoch>, "bids": [...] }` is written atomically (temp file + rename) to `provider.manifest_path`.
 
-The loop does not need API keys: standing-demand, offers, keys and vectors are public. Only the optional exchange refresh and backend checks below use credentials.
+The loop does not need API keys: standing-demand, offers, stats, keys and vectors are public. Only the optional exchange refresh and backend checks below use credentials.
 
 ### Withdraw offers while their backend is down
 
@@ -193,6 +197,24 @@ The exchange polls the manifest about every 30 seconds. To ask for an immediate 
 - Outside its hours an offer is left out of the manifest, and `price` prints `- myorg:model-a-spot paused: outside active_hours_utc (22:00-06:00)`.
 - **The change is not instant.** `price` applies it at the first iteration after the boundary, up to one `poll_interval_ms` late, and the exchange sees it at its next poll (30 s ± 20%). Withdrawing an offer needs no exchange request, so an exchange outage does not delay it. Requests that are already running are not interrupted.
 
+### Daily caps
+
+`max_daily_requests` and `max_daily_tokens` withdraw all offers once your provider has sold that much on a UTC day:
+
+```json
+{ "max_daily_requests": 5000, "max_daily_tokens": 200000000 }
+```
+
+Set one or both on `provider`. The first one reached applies to **all offers of the provider**. Caps per offer are not supported, because the exchange has no per-offer usage that a provider key can read.
+
+- **The caps track public settled provider volume**: your `by_provider` row in `GET /v1/exchange/stats?window=all`. Free requests count; failed requests and jobs on unlisted or privately owned offers do not. Tokens are input, cached input and output together.
+- The exchange reports all-time totals, so `price` adds up the increases it sees from the first reading after 00:00 UTC. Sales before that first reading are not counted, also on the day you turn a cap on.
+- **Without a `by_provider` row there is no count, so a cap does nothing.** The exchange adds your row with your first request, and leaves out removed and payout-frozen providers.
+- The count is kept in `<manifest_path>.daily-usage.json`, so a restart does not reset it. To restart today's count from zero, stop `price` and delete the file.
+- **A cap is not exact.** Leave a margin: requests still sell until `price` reads the new total (`poll_interval_ms`, plus up to 30 s of exchange caching) and the exchange polls the manifest, and running requests finish.
+- At the cap, each completed iteration prints `- myorg:model-a-spot paused: max_daily_requests reached (5003 of 5000), resumes after 00:00 UTC`.
+- If the stats request fails, the iteration fails like for any other exchange request: published bids stay until `valid_for_ms` ends, and withdrawn offers stay withdrawn.
+
 ### Graceful shutdown
 
 On `SIGTERM` or `SIGINT`, `price` stops quoting and atomically publishes `{ "seq_epoch": N, "bids": [] }`. Without this, the last signed bids stay valid for up to `valid_for_ms` after the node is gone. It then waits `drain_wait_ms` and exits `0`. A second signal exits `1` immediately.
@@ -215,6 +237,7 @@ The template contains **placeholder values only** — no real keys, no real endp
 | | `manifest_path` | Where the pricing loop writes `offers.json` (relative to `config.json` or absolute). |
 | | `seq_epoch` | Session epoch, `>= 1` (default `1`). Raise it by exactly 1 when you need to reset revisions. |
 | | `active_hours_utc` (optional) | UTC windows in which offers are published, for example `["22:00-06:00"]`. Default: always. |
+| | `max_daily_requests`, `max_daily_tokens` (optional) | [Daily caps](#daily-caps) for the whole provider, `>= 1`. Default: no cap. |
 | `exchange` | `base_url` | Exchange API root; replace the placeholder with the real exchange URL. |
 | | `refresh_token_env` (optional) | Name of the environment variable holding the provider token for the [exchange refresh](#exchange-refresh). `price` refuses to start if it is named but unset or malformed. |
 | `server` | `host`, `port` | Listen address of `serve`. |
@@ -278,6 +301,8 @@ All tests are offline (local mock exchange, zero live API calls):
 - backend health gate: failed preflight, outage and recovery, failing exchange, hung backend, cache-report schedule, leftover manifest, key redaction, prompt stop;
 - exchange refresh: rate limit, trailing call, rejected call;
 - active hours: window edges, windows across midnight, offer lists replacing the provider list, validation;
+- daily caps: withdrawal, UTC reset, restart, cached and missing stats, failing exchange, damaged count file;
+- active hours and daily caps together with the backend health gate;
 - deploy templates: non-root image, no secrets, cache-report flags;
 - `price --once` and `verify-bid` and `verify-vectors` CLI flows and generated-key checks;
 - manifest server `503` before first manifest, `200` with fresh valid signed offers, `/healthz`, `404`/`405`, and TLS-required failures;

@@ -187,6 +187,10 @@ async function startMockExchange() {
       res.end(JSON.stringify(state.demand));
       return;
     }
+    if (url.pathname === "/v1/exchange/stats" && url.search === "?window=all") {
+      res.end(JSON.stringify(state.stats));
+      return;
+    }
     if (url.pathname === "/v1/exchange/offers") {
       res.end(JSON.stringify(state.offers));
       return;
@@ -1195,7 +1199,7 @@ test("a failed iteration leaves the manifest alone when no published offer has c
   const { config, manifestPath, priceAt } = await startScheduledOffers(t, { offerHours: ["22:00-06:00"] });
   const down = { fetchImpl: failingFetch("/v1/exchange/") };
   await assert.rejects(priceAt("12:00:00", down));
-  assert.ok(!fs.existsSync(manifestPath), "nothing to withdraw from");
+  assert.deepEqual(readBids(manifestPath), [], "a missing manifest becomes an empty one");
   const unchangedAfterFailureAt = async (time) => {
     const before = fs.statSync(manifestPath, { bigint: true });
     await assert.rejects(priceAt(time, down));
@@ -1247,6 +1251,164 @@ test("active_hours_utc is validated on the provider and on offers", () => {
     ]) {
       assert.throws(configWith(hours, level), (error) => error.message.includes(`${level}.active_hours_utc`));
     }
+  }
+});
+
+/** Two offers under a provider cap. `at(time, sold)` prices with the all-time totals `sold`; null leaves the row out. */
+async function startCappedOffers(t, caps) {
+  const { config, mock, manifestPath } = await startScheduledOffers(t);
+  Object.assign(config.provider, caps);
+  validateConfig(config);
+  const at = async (time, sold, { generatedAt = time, ...overrides } = {}) => {
+    const row = sold && { requests: 0, input_tokens: 0, cached_tokens: 0, output_tokens: 0, ...sold };
+    mock.state.stats = {
+      generated_at_ms: Date.parse(generatedAt),
+      by_provider: [
+        { provider_slug: "other", requests: 9e6, input_tokens: 9e9, cached_tokens: 9e9, output_tokens: 9e9 },
+        ...(row ? [{ provider_slug: "myorg", ...row }] : []),
+      ],
+    };
+    // A fresh state each time: the count must survive a restart.
+    const input = { config, signingKeyPath: config.provider.signing_key_path, manifestPath, state: createPricingState() };
+    const result = await priceOnce({ ...input, now: () => Date.parse(time), ...overrides });
+    return { paused: result.paused, published: readBids(manifestPath).length };
+  };
+  return { at, config, manifestPath, mock, usagePath: `${manifestPath}.daily-usage.json` };
+}
+
+test("max_daily_requests withdraws every offer at the cap and resumes on the next UTC day", async (t) => {
+  const { at, manifestPath } = await startCappedOffers(t, { max_daily_requests: 10 });
+  assert.equal((await at("2026-01-15T08:00:00Z", { requests: 500 })).published, 2, "earlier sales do not count");
+  assert.equal((await at("2026-01-15T09:00:00Z", { requests: 509 })).published, 2);
+  const [before] = readBids(manifestPath);
+  const reason = "max_daily_requests reached (12 of 10), resumes after 00:00 UTC";
+  assert.deepEqual(await at("2026-01-15T10:00:00Z", { requests: 512 }), {
+    published: 0,
+    paused: [{ offer_id: "myorg:night", reason }, { offer_id: "myorg:plain", reason }],
+  });
+  assert.equal((await at("2026-01-15T23:59:59Z", { requests: 512 })).published, 0);
+  assert.equal((await at("2026-01-16T00:00:00Z", { requests: 512 })).published, 2);
+  const [after] = readBids(manifestPath);
+  assert.ok(after.revision > before.revision);
+  assert.ok(!Object.keys(after).some((key) => key.startsWith("max_daily")));
+  assert.equal((await at("2026-01-16T01:00:00Z", { requests: 522 })).published, 0, "the new day has its own count");
+});
+
+test("max_daily_tokens counts input, cached and output tokens", async (t) => {
+  const { at } = await startCappedOffers(t, { max_daily_requests: 1000, max_daily_tokens: 100 });
+  await at("2026-01-15T08:00:00Z", { input_tokens: 5, cached_tokens: 5, output_tokens: 5 });
+  assert.equal((await at("2026-01-15T09:00:00Z", { input_tokens: 25, cached_tokens: 75, output_tokens: 14 })).published, 2);
+  const { paused, published } = await at("2026-01-15T10:00:00Z", { input_tokens: 25, cached_tokens: 75, output_tokens: 15 });
+  assert.equal(published, 0);
+  assert.match(paused[0].reason, /^max_daily_tokens reached \(100 of 100\)/);
+});
+
+test("a stats response cached before midnight does not reset the cap", async (t) => {
+  const { at } = await startCappedOffers(t, { max_daily_requests: 10 });
+  await at("2026-01-15T08:00:00Z", { requests: 0 });
+  assert.equal((await at("2026-01-15T23:59:50Z", { requests: 10 })).published, 0);
+  const cached = { generatedAt: "2026-01-15T23:59:50Z" };
+  assert.equal((await at("2026-01-16T00:00:10Z", { requests: 10 }, cached)).published, 0);
+  assert.equal((await at("2026-01-16T00:00:40Z", { requests: 11 })).published, 2);
+  assert.equal((await at("2026-01-16T00:01:10Z", { requests: 10 }, cached)).published, 2, "an older response is ignored");
+  assert.equal((await at("2026-01-16T02:00:00Z", { requests: 21 })).published, 0);
+});
+
+test("a provider row that is missing for a while changes no count", async (t) => {
+  const { at } = await startCappedOffers(t, { max_daily_requests: 10 });
+  assert.equal((await at("2026-01-15T08:00:00Z", null)).published, 2);
+  assert.equal((await at("2026-01-15T08:30:00Z", { requests: 5000 })).published, 2, "the first row is the starting point");
+  assert.equal((await at("2026-01-15T09:00:00Z", { requests: 5010 })).published, 0);
+  assert.equal((await at("2026-01-15T10:00:00Z", null)).published, 0);
+  assert.equal((await at("2026-01-16T00:00:00Z", null)).published, 2);
+  assert.equal((await at("2026-01-16T01:00:00Z", { requests: 5019 })).published, 2, "yesterday's total is the baseline");
+});
+
+test("sales still count after the all-time total falls", async (t) => {
+  const { at } = await startCappedOffers(t, { max_daily_requests: 10 });
+  await at("2026-01-15T08:00:00Z", { requests: 5000 });
+  await at("2026-01-15T09:00:00Z", { requests: 5004 });
+  assert.equal((await at("2026-01-15T10:00:00Z", { requests: 3000 })).published, 2);
+  assert.match((await at("2026-01-15T11:00:00Z", { requests: 3006 })).paused[0].reason, /\(10 of 10\)/);
+});
+
+test("a stats time far in the future is refused and does not block the next reset", async (t) => {
+  const { at } = await startCappedOffers(t, { max_daily_requests: 10 });
+  await at("2026-01-15T08:00:00Z", { requests: 0 });
+  const future = { generatedAt: "2027-01-15T08:00:00Z" };
+  await assert.rejects(at("2026-01-15T08:30:00Z", { requests: 0 }, future), /unexpected \/v1\/exchange\/stats response/);
+  assert.equal((await at("2026-01-15T09:00:00Z", { requests: 10 })).published, 0);
+  assert.equal((await at("2026-01-16T09:00:00Z", { requests: 10 })).published, 2);
+});
+
+test("at the cap, bids of offers that left the config are withdrawn too", async (t) => {
+  const { at, config, manifestPath } = await startCappedOffers(t, { max_daily_requests: 10 });
+  await at("2026-01-15T08:00:00Z", { requests: 0 });
+  config.offers.pop();
+  const noDemand = { fetchImpl: failingFetch("standing-demand") };
+  await assert.rejects(at("2026-01-15T09:00:00Z", { requests: 10 }, noDemand), /HTTP 500/);
+  assert.deepEqual(readBids(manifestPath), []);
+});
+
+test("a reached cap is published when other exchange requests fail, and failing stats change nothing", async (t) => {
+  const { at, manifestPath } = await startCappedOffers(t, { max_daily_requests: 10 });
+  await at("2026-01-15T08:00:00Z", { requests: 0 });
+  const before = fs.readFileSync(manifestPath, "utf8");
+  const noStats = { fetchImpl: failingFetch("/v1/exchange/stats") };
+  await assert.rejects(at("2026-01-15T09:00:00Z", { requests: 10 }, noStats), /stats failed with HTTP 500/);
+  assert.equal(fs.readFileSync(manifestPath, "utf8"), before);
+  const noDemand = { fetchImpl: failingFetch("standing-demand") };
+  await assert.rejects(at("2026-01-15T10:00:00Z", { requests: 10 }, noDemand), /HTTP 500/);
+  assert.deepEqual(readBids(manifestPath), []);
+  await assert.rejects(at("2026-01-16T00:00:00Z", { requests: 10 }, noStats), /HTTP 500/);
+  assert.deepEqual(readBids(manifestPath), [], "offers stay withdrawn until the new day's total is known");
+});
+
+test("an offer stays closed outside its hours after the cap resets", async (t) => {
+  const { at, config } = await startCappedOffers(t, { max_daily_requests: 10 });
+  config.offers[0].active_hours_utc = ["08:00-12:00"];
+  await at("2026-01-15T08:00:00Z", { requests: 0 });
+  const capped = await at("2026-01-15T13:00:00Z", { requests: 10 });
+  assert.deepEqual(capped.paused.map((offer) => offer.reason.split(" ")[0]), ["outside", "max_daily_requests"]);
+  assert.equal((await at("2026-01-16T00:00:00Z", { requests: 10 })).published, 1);
+});
+
+test("a damaged daily count stops pricing, and another provider starts its own", async (t) => {
+  const { at, config, manifestPath, usagePath } = await startCappedOffers(t, { max_daily_requests: 10 });
+  await at("2026-01-15T08:00:00Z", { requests: 0 });
+  const before = fs.readFileSync(manifestPath, "utf8");
+  const saved = JSON.parse(fs.readFileSync(usagePath, "utf8"));
+  for (const damaged of ["", "{", "null", "{}", JSON.stringify({ ...saved, used: { requests: 0 } })]) {
+    fs.writeFileSync(usagePath, damaged);
+    await assert.rejects(at("2026-01-15T09:00:00Z", { requests: 1 }), /daily-usage\.json is damaged; delete it/);
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), before);
+  }
+  fs.writeFileSync(usagePath, JSON.stringify({ ...saved, source: `${config.exchange.base_url} another` }));
+  config.exchange.base_url += "/";
+  assert.equal((await at("2026-01-15T10:00:00Z", { requests: 700 })).published, 2);
+  config.exchange.base_url = config.exchange.base_url.slice(0, -1);
+  assert.equal((await at("2026-01-15T11:00:00Z", { requests: 710 })).published, 0, "a trailing slash is the same exchange");
+});
+
+test("unexpected stats fail the iteration", async (t) => {
+  const { at } = await startCappedOffers(t, { max_daily_tokens: 10 });
+  for (const sold of [{ requests: "1" }, { output_tokens: -1 }, { cached_tokens: null, input_tokens: 0.5 }]) {
+    await assert.rejects(at("2026-01-15T08:00:00Z", sold), /unexpected \/v1\/exchange\/stats response/);
+  }
+});
+
+test("daily caps are validated, and without one no stats are requested", async (t) => {
+  const { at, config, mock, usagePath } = await startCappedOffers(t, {});
+  await at("2026-01-15T08:00:00Z", { requests: 1 });
+  assert.ok(mock.requests.every((request) => request.path !== "/v1/exchange/stats"));
+  assert.ok(!fs.existsSync(usagePath));
+  for (const key of ["max_daily_requests", "max_daily_tokens"]) {
+    for (const value of [0, -1, 1.5, "10", null]) {
+      const provider = { ...config.provider, [key]: value };
+      assert.throws(() => validateConfig({ ...config, provider }), new RegExp(`provider\\.${key} must be an integer`));
+    }
+    const offers = [{ ...config.offers[0], [key]: 10 }];
+    assert.throws(() => validateConfig({ ...config, offers }), /not a recognised setting/);
   }
 });
 
