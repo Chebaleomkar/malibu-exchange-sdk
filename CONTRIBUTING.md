@@ -12,7 +12,7 @@ Submit a solid pull request and get it merged, and we will give you a free `$29`
 2. Within 3 days of your comment (7 days for a `good first issue`), open a draft pull request that links the issue. It doesn't need to be finished.
 3. If there is no draft pull request by then, the issue is open again and anyone can claim it.
 
-You can have up to 3 open claims at a time.
+You can have up to 3 open claims at a time. A draft pull request still counts as an open claim. Marking it ready for review frees up that slot.
 
 ## Getting Started
 
